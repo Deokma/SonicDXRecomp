@@ -1,0 +1,53 @@
+--- a/recompiler/a64_backend.cpp
++++ b/recompiler/a64_backend.cpp
+@@ -176,7 +176,7 @@
+     std::size_t spilled = 0, instructions = 0, invalid = 0, spin_loops = 0;
+ };
+ 
+-enum PathFlags : unsigned { P_FLUSH = 1, P_FLUSH_ALL = 2, P_RELOAD = 4, P_RELOAD_ALL = 8, P_LR_IMM = 16, P_ABI = 32, P_RET = 64 };
++enum PathFlags : unsigned { P_FLUSH = 1, P_FLUSH_ALL = 2, P_RELOAD = 4, P_RELOAD_ALL = 8, P_LR_IMM = 16, P_ABI = 32, P_RET = 64, P_SITE = 128 };
+ constexpr int kFall = -2, kExit = -1;
+ 
+ struct Path {
+@@ -316,7 +316,10 @@
+     void epilogue();
+     void path(int target, unsigned flags, VSet uses = {}, VSet defs = {}, int callee = -1);
+     std::vector<VSet> observed(bool callers, bool callee_reads) const;
+-    VSet sync(const Path& p) const { return (p.flags & P_RET) ? ret_ : (p.flags & P_ABI) ? abi_ : mask_; }
++    VSet sync(const Path& p) const {
++        if (p.flags & P_SITE) return VSet::all();
++        return (p.flags & P_RET) ? ret_ : (p.flags & P_ABI) ? abi_ : mask_;
++    }
+     // Index of the translated function starting at target (-1: none).
+     int callee_at(std::uint32_t target) const {
+         auto it = p_.by_start.find(target);
+@@ -1403,14 +1406,16 @@
+     if (op == 24 || op == 25 || (op >= 36 && op <= 39) || op == 44 || op == 45) uses.add_i(V_R + i.rs());
+     if (op >= 52 && op <= 55) uses.add_f(V_F + i.rs());
+     if (analyzing_) cur().falls = false;
+-    path(kFall, P_FLUSH | P_RELOAD, uses);
++    // The helper interprets one instruction, not a guest ABI call. Its
++    // operands and results may live in nonvolatile GPRs/FPRs or spill slots.
++    path(kFall, P_FLUSH | P_RELOAD | P_SITE, uses);
+     if (analyzing_) return;
+     VSet after = info_[k_ + 1].live_in;
+     flush(flush_here());
+     a_.movx(0, xc_);
+     a_.mov32(1, pc);
+     call_import(I_SITE);
+-    reload(mask_ & after);
++    reload(after);
+ }
+ 
+ void Compiler::emit_runtime_call(Import fn, std::uint32_t pc, std::uint32_t word) {
+--- a/backend/include/gcbe/blob.h
++++ b/backend/include/gcbe/blob.h
+@@ -8,7 +8,7 @@
+ #define GCBE_MAGIC 0x45424347u /* "GCBE" */
+ #define GCBE_VERSION 1u
+ /* Bumped whenever generated code changes; images from another translator are retranslated. */
+-#define GCBE_TRANSLATOR 42u
++#define GCBE_TRANSLATOR 43u
+ 
+ /* DISCOVERED: functions found in the DOL rather than taken from a symbol list. */
+ enum { GCBE_FLAG_VIRTUAL_TIME = 1u, GCBE_FLAG_DISCOVERED = 2u };

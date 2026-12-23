@@ -1,0 +1,26 @@
+--- a/frontend/include/gcrt/frontend.hpp
++++ b/frontend/include/gcrt/frontend.hpp
+@@ -30,6 +30,9 @@
+     // GlesLimits::queued_tasks; 0 keeps Starlet's default. Deeper queues ride out slow frames at
+     // the cost of input lag.
+     unsigned queued_tasks = 0;
++    // Optional six-byte disc identifier and revision for a single-game port.
++    const char* expected_disc_id = nullptr;
++    int expected_disc_revision = -1;
+ };
+ 
+ // Command line:
+--- a/frontend/src/frontend.cpp
++++ b/frontend/src/frontend.cpp
+@@ -573,6 +573,11 @@
+         auto image = starlet::disc::open_disc_image(disc_path);
+         starlet::disc::GameVolume volume(*image);
+         header = volume.boot();
++        if ((game.expected_disc_id && std::memcmp(header.data(), game.expected_disc_id, 6) != 0)
++          || (game.expected_disc_revision >= 0 && header[7] != game.expected_disc_revision)) {
++            error = "unsupported GameCube disc identifier or revision";
++            return false;
++        }
+         dol = volume.main_dol();
+         if (!game.symbols) module_files = gcr::module_files(volume);
+     } catch (const starlet::disc::DiscError& e) {

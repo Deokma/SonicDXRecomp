@@ -1,0 +1,39 @@
+--- a/runtime/include/gcrt/os_thread.hpp
++++ b/runtime/include/gcrt/os_thread.hpp
+@@ -44,4 +44,17 @@
+     return in_ram(sp, 8) ? read32(sp + 4) : 0;
+ }
+ 
++// Opt-in diagnostics on the guest thread. Limit the walk and never dereference
++// a corrupt thread pointer beyond MEM1.
++inline void log_active_threads(std::uint64_t field) {
++    log("guest threads: field %llu current %08x\n", static_cast<unsigned long long>(field), read32(0x800000E4u));
++    std::uint32_t t = read32(kActiveQueueHead);
++    for (int n = 0; n < kMaxThreads && in_ram(t, kSize); ++n, t = read32(t + kActiveNext)) {
++        log(" guest thread %08x state %u pri %d queue %08x saved_pc %08x hops %08x %08x %08x %08x\n",
++            t, unsigned(read16(t + kState)), static_cast<int>(read32(t + kPriority)),
++            read32(t + kQueue), read32(t + 0x198),
++            return_address(t, 1), return_address(t, 2), return_address(t, 3), return_address(t, 4));
++    }
++}
++
+ } // namespace gcrt::os_thread
+--- a/frontend/src/frontend.cpp
++++ b/frontend/src/frontend.cpp
+@@ -5,6 +5,7 @@
+ #include "gcrt/gx_starlet.hpp"
+ #include "gcrt/input.hpp"
+ #include "gcrt/runtime.hpp"
++#include "gcrt/os_thread.hpp"
+ #include "gcrt/sampler.hpp"
+ 
+ #include <SDL.h>
+@@ -859,6 +860,8 @@
+         }
+         poll_quit();
+         pads.update();
++        static const bool trace_threads = std::getenv("GCRT_TRACE_GUEST_THREADS") != nullptr;
++        if (trace_threads && field % 240 == 0) os_thread::log_active_threads(field);
+         if (game.retrace) game.retrace(field);
+         gx_flush();
+         if (!capture.empty() && field % capture_every == 0) {

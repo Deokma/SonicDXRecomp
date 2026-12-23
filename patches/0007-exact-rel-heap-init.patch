@@ -1,0 +1,124 @@
+--- a/backend/modules.cpp
++++ b/backend/modules.cpp
+@@ -226,6 +226,20 @@
+     return gcrt::host(address);
+ }
+ 
++// Fixed-layout REL startup leaf: use the same local-code digest as the module cache.
++bool sonic_heap_init(const Module& m) {
++    constexpr std::uint32_t pc = 0x803DB1B0u, size = 0xA4u;
++    if (m.id != 1 || m.prolog != 0x804C4030u) return false;
++    for (const auto& site : m.sites)
++        if (site.address >= pc && site.address < pc + size) return false;
++    const auto* code = guest_ram(pc, size);
++    if (!code) return false;
++    static constexpr std::uint8_t expected[20] = {0xaf, 0x74, 0x02, 0xc0, 0xcc, 0xfb, 0xc4, 0xbe, 0x0e, 0xe8, 0x7f, 0x17, 0x31, 0x15, 0x6f, 0xd5, 0xec, 0x50, 0x6f, 0x5a};
++    std::uint8_t actual[20];
++    sha1(code, size, actual);
++    return std::memcmp(actual, expected, sizeof actual) == 0;
++}
++
+ gcbe_program* translate_module(const Module& module, std::uint64_t key) {
+     if (auto it = mapped.find(key); it != mapped.end()) return it->second;
+     std::string error;
+@@ -233,14 +247,16 @@
+     if (!module_dol(guest_ram, module, dol, error)) gcrt::fatal("%s", error.c_str());
+     std::uint8_t sha[20];
+     sha1(dol.data(), dol.size(), sha);
+-    char name[64];
+-    std::snprintf(name, sizeof name, "/module-%u-%016llx.gcbe", module.id, static_cast<unsigned long long>(key));
++    const bool native_heap = sonic_heap_init(module);
++    char name[80];
++    std::snprintf(name, sizeof name, "/module-%u-%016llx%s.gcbe", module.id, static_cast<unsigned long long>(key), native_heap ? "-heap1" : "");
+     const std::string path = cache_dir + name;
+     const std::uint32_t flags = GCBE_FLAG_DISCOVERED | (gcrt::virtual_time ? GCBE_FLAG_VIRTUAL_TIME : 0);
+     if (!gcbe_cache_valid(path.c_str(), sha, flags)) {
+         Request request;
+         request.dol_bytes = std::move(dol);
+         request.out = path;
++        if (native_heap) request.module_hle = {{0x803DB1B0u, "SonicHeapInit"}};
+         request.options.virtual_time = gcrt::virtual_time;
+         for (const auto& site : module.sites) request.options.sites.push_back(site.address);
+         // Reached only through sites once they are translated as such.
+--- a/recompiler/a64_translate.hpp
++++ b/recompiler/a64_translate.hpp
+@@ -17,6 +17,7 @@
+     std::vector<std::uint8_t> dol_bytes;   // used instead of dol/disc when not empty
+     std::vector<gcr::ModuleEntry> module_entries;   // for discovery (module_entries.hpp)
+     std::vector<std::uint8_t> module_key;            // gcr::module_key of the disc's modules
++    std::vector<std::pair<std::uint32_t, std::string>> module_hle;
+     Options options;
+     bool exact = false;   // every function synchronises all registers (gekko-recomp --exact)
+     bool natives = true;  // false: translate recognised SDK functions too (gcbe --no-natives)
+--- a/recompiler/a64_translate.cpp
++++ b/recompiler/a64_translate.cpp
+@@ -28,6 +28,7 @@
+     else if (!gcr::load_dtk_symbols(request.symbols, symbols, error)) return false;
+     gcr::Config config;
+     if (!request.config.empty() && !gcr::load_config(request.config, config, error)) return false;
++    for (const auto& [address, name] : request.module_hle) config.hle.emplace(address, name);
+     gcr::Program program;
+     gcr::ProgramOptions po;
+     po.exact = request.exact;
+--- a/backend/loader.cpp
++++ b/backend/loader.cpp
+@@ -86,6 +86,7 @@
+     {"gc_site", (const void*)&gc_site}, {"gc_call_site", (const void*)&gc_call_site},
+     {"gc_gp", (const void*)&gc_gp}, {"gc_gather_burst", (const void*)&gc_gather_burst},
+     {"hle_SdkFillMem", (const void*)&hle_SdkFillMem},
++    {"hle_SonicHeapInit", (const void*)&hle_SonicHeapInit},
+     {"hle_Nop", (const void*)&hle_Nop}, {"hle_PSMTXConcat", (const void*)&hle_PSMTXConcat},
+     {"hle_PSVECAdd", (const void*)&hle_PSVECAdd}, {"hle_PSVECSubtract", (const void*)&hle_PSVECSubtract}, {"hle_PSVECScale", (const void*)&hle_PSVECScale}, {"hle_PSVECNormalize", (const void*)&hle_PSVECNormalize}, {"hle_PSVECSquareMag", (const void*)&hle_PSVECSquareMag}, {"hle_PSVECCrossProduct", (const void*)&hle_PSVECCrossProduct},
+     {"hle_PSVECMag", (const void*)&hle_PSVECMag}, {"hle_sinf", (const void*)&hle_sinf}, {"hle_cosf", (const void*)&hle_cosf}, {"hle_WriteMTXPS4x3", (const void*)&hle_WriteMTXPS4x3},
+--- a/runtime/include/gcrt/recomp.h
++++ b/runtime/include/gcrt/recomp.h
+@@ -63,6 +63,7 @@
+ void gc_site(gc_ctx*, uint32_t pc);
+ void gc_call_site(gc_ctx*, uint32_t pc);
+ /* Runtime replacements of recognised SDK functions (recompiler/natives.hpp). */
++void hle_SonicHeapInit(gc_ctx*);
+ void hle_Nop(gc_ctx*);
+ void hle_SdkFillMem(gc_ctx*);
+ void hle_PSMTXConcat(gc_ctx*);
+--- a/runtime/src/natives.cpp
++++ b/runtime/src/natives.cpp
+@@ -136,6 +136,39 @@
+     if (n) c->ca = 1;
+     c->cr[0] = c->cr[1] = 0;
+     c->cr[2] = 1;
++    c->cr[3] = c->so;
++}
++
++// Matched only for module 1 with the exact relocated initializer.
++void hle_SonicHeapInit(gc_ctx* c) {
++    constexpr std::uint32_t base = 0x807AF1A0u, size = 0x90000u;
++    constexpr std::uint32_t slot = base - 16u, end = base + size;
++    static_assert(slot >= 0x80000000u && end + 16u <= 0x80000000u + gcrt::kRamSize);
++    gc_st32(gc_mem, slot, base);
++#ifdef GC_WATCH
++    if (gc_watch_lo != gc_watch_hi) {
++        for (std::uint32_t j = 0; j < size; ++j) gc_st8(gc_mem, base + j, 0xFFu);
++    } else
++#endif
++    {
++        gcrt::ram_will_write(base - 0x80000000u, size);
++        std::memset(gc_mem + base, 0xFF, size);
++    }
++    gc_st32(gc_mem, base, end);
++    gc_st32(gc_mem, base + 4, 0);
++    gc_st32(gc_mem, base + 8, end);
++    gc_st32(gc_mem, base + 12, 0);
++    gc_st32(gc_mem, end, 0);
++    gc_st32(gc_mem, end + 4, base);
++    gc_st32(gc_mem, end + 8, 0);
++    gc_st32(gc_mem, end + 12, base);
++    c->r[0] = c->r[3] = base;
++    c->r[4] = c->ctr = 0;
++    c->r[5] = slot;
++    c->r[6] = end;
++    c->r[7] = size;
++    c->cr[0] = c->cr[2] = 0;
++    c->cr[1] = 1;
+     c->cr[3] = c->so;
+ }
+ 

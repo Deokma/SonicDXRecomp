@@ -1,0 +1,46 @@
+--- a/runtime/src/dsp_lle.cpp
++++ b/runtime/src/dsp_lle.cpp
+@@ -3,6 +3,7 @@
+ #include "dsp_lle.hpp"
+ 
+ #include "gcrt/runtime.hpp"
++#include "gcrt/dsp_clock.hpp"
+ #include "starlet/dsp/microcode.hpp"
+ 
+ #include "Common/CommonTypes.h"
+@@ -32,7 +33,6 @@
+ namespace gcrt {
+ namespace {
+ 
+-constexpr std::uint64_t kDspHz = 81000000;   // CPU clock / 6
+ constexpr std::uint64_t kSliceNs = 250000;
+ 
+ // The model's and the LLE's outputs for the same CPU input: mails in order, interrupts per
+@@ -373,7 +373,7 @@
+     }
+ 
+     void advance() override {
+-        const u64 target = (now_ns() - origin_) * kDspHz / 1000000000ull;
++        const u64 target = dsp_cycles_from_ns(now_ns() - origin_);
+         if (target <= cycles_) return;
+         if (probing_) {
+             // One instruction per cycle, holding at a probe point the model has not reached.
+--- /dev/null
++++ b/runtime/include/gcrt/dsp_clock.hpp
+@@ -0,0 +1,16 @@
++#pragma once
++
++#include <cstdint>
++
++namespace gcrt {
++
++// GameCube DSP clock (486 MHz / 6). Split before multiplying:
++// a direct nanoseconds * 81 MHz overflows after about 228 seconds.
++constexpr std::uint64_t dsp_cycles_from_ns(std::uint64_t elapsed_ns) {
++    constexpr std::uint64_t hz = 81000000;
++    constexpr std::uint64_t ns_per_second = 1000000000;
++    return (elapsed_ns / ns_per_second) * hz +
++           (elapsed_ns % ns_per_second) * hz / ns_per_second;
++}
++
++} // namespace gcrt

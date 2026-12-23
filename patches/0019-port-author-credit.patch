@@ -1,0 +1,59 @@
+--- a/frontend/include/gcrt/frontend.hpp
++++ b/frontend/include/gcrt/frontend.hpp
+@@ -33,6 +33,8 @@
+     // Optional six-byte disc identifier and revision for a single-game port.
+     const char* expected_disc_id = nullptr;
+     int expected_disc_revision = -1;
++    // Credit for this adaptation; upstream runtimes retain their own attribution.
++    const char* port_author = "Producdevity";
+ };
+ 
+ // Command line:
+--- a/frontend/src/frontend.cpp
++++ b/frontend/src/frontend.cpp
+@@ -137,7 +137,7 @@
+ }
+ 
+ // GL thread, context current. Idempotent.
+-void init(const char* title, void (*on_ready)()) {
++void init(const char* title, const char* port_author, void (*on_ready)()) {
+     static bool attempted = false;
+     if (attempted) return;
+     attempted = true;
+@@ -161,7 +161,7 @@
+     config.config_path = path.c_str();
+     config.port_name = title;
+     config.port_version = version.c_str();
+-    config.port_author = "Producdevity";
++    config.port_author = port_author;
+     config.on_pause = paused;
+     std::lock_guard<std::timed_mutex> lock(mutex);
+     const spo_result result = spo_init(&config);
+@@ -762,7 +762,7 @@
+     static std::string capture_path;
+     renderer.set_swap([&display, &game] {
+ #ifdef PORT_HAS_OVERLAY
+-        overlay::init(game.title, game.overlay_ready);   // GL_INLINE runs: no submission thread bound the context
++        overlay::init(game.title, game.port_author, game.overlay_ready);   // GL_INLINE runs: no submission thread bound the context
+         overlay::frame(display.window);
+ #endif
+         std::string path;
+@@ -803,7 +803,7 @@
+         renderer.start_submission([] {}, [&display, &game] {
+                                       SDL_GL_MakeCurrent(display.window, display.gl);
+ #ifdef PORT_HAS_OVERLAY
+-                                      overlay::init(game.title, game.overlay_ready);
++                                      overlay::init(game.title, game.port_author, game.overlay_ready);
+ #endif
+                                       if (!gl_known) {
+                                           gl_pthread = pthread_self();
+--- a/third_party/sbc-port-overlay/src/layout.c
++++ b/third_party/sbc-port-overlay/src/layout.c
+@@ -571,6 +571,7 @@
+     if (spo->tab == spo_menu_tabs() - 1) {
+         char port[160], author[64], renderer[96];
+         const char *about[] = {port, author, renderer,
++                               "Runtime   Producdevity/gekko-recomp (GPL-3.0)",
+                                "Overlay   Producdevity/sbc-port-overlay " SPO_VERSION " (MIT)",
+                                "Font      Spleen (BSD-2-Clause)", NULL};
+         int row = 0, i, values = spo->author[0] ? 3 : 2;

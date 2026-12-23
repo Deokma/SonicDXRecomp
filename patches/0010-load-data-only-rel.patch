@@ -1,0 +1,22 @@
+--- a/backend/loader.cpp
++++ b/backend/loader.cpp
+@@ -283,6 +283,19 @@
+         fail(error, error_size, "translated code: bad header or version");
+         return nullptr;
+     }
++    // A data-only REL has nothing to map. The translator can still emit its
++    // normal import-name table; no function or relocation refers to it.
++    if (!h.code_size) {
++        if (h.function_count || h.reloc_count || h.code_offset < sizeof h) {
++            fail(error, error_size, "translated code: inconsistent empty program");
++            return nullptr;
++        }
++        auto* p = new gcbe_program{};
++        p->flags = h.flags;
++        p->dol_hash = h.dol_hash;
++        std::memcpy(p->dol_sha1, h.dol_sha1, 20);
++        return p;
++    }
+     std::vector<const void*> imports;
+     const char* names = reinterpret_cast<const char*>(file.data() + h.imports_offset);
+     for (std::uint32_t i = 0; i < h.import_count; ++i) {

@@ -1,0 +1,49 @@
+--- a/runtime/src/natives.cpp
++++ b/runtime/src/natives.cpp
+@@ -103,25 +103,30 @@
+ 
+ extern "C" {
+ 
+-// Only installed for the exact GXSE8P decompression leaf, with the original
+-// startup packed/unpacked lengths. Bound both guest RAM spans before copying.
++// The same GXSE8P leaf unpacks both the main REL and scene payloads.
++// Each call points at a SaCompGC header, including those inside a REL wrapper.
+ void hle_SonicMainSaComp(gc_ctx* c) {
+-    constexpr std::uint32_t packed = 2139000, unpacked = 4638756;
+-    const auto src = c->r[3], dst = c->r[4];
+-    const auto valid = [](std::uint32_t addr, std::uint32_t n) {
+-        const auto off = addr - 0x80000000u;
+-        return off < gcrt::kRamSize && n <= gcrt::kRamSize - off;
++    constexpr std::uint32_t base = 0x80000000u;
++    const auto remaining = [](std::uint32_t addr) {
++        const auto offset = addr - base;
++        return offset < gcrt::kRamSize ? gcrt::kRamSize - offset : 0u;
+     };
+-    if (!valid(src, packed) || !valid(dst, unpacked) || !valid(c->r[13] - 32176u, 4))
+-        gcrt::fatal("Sonic main module buffers are outside MEM1");
++    const auto src = c->r[3], dst = c->r[4], scratch = c->r[13] - 32176u;
++    if (remaining(src) < 16 || !remaining(dst) || remaining(scratch) < 4)
++        gcrt::fatal("SaCompGC buffers outside MEM1: %08x -> %08x", src, dst);
++
++    // Decode into staging memory so overlapping inputs are safe and a bad
++    // stream cannot leave a partially written guest module.
+     std::vector<std::uint8_t> bytes;
+-    if (!gcrt::sacomp_decode(gcrt::host(src), packed, unpacked, bytes) || bytes.size() != unpacked)
+-        gcrt::fatal("Sonic main module does not match the supported GXSE8P stream");
+-    gcrt::ram_will_write(dst - 0x80000000u, unpacked);
+-    std::memcpy(gcrt::host(dst), bytes.data(), bytes.size());
+-    // The guest leaf keeps a pointer to its (now returned) stack scratch in SDA.
+-    gcrt::write32(c->r[13] - 32176u, c->r[1] - 72u);
+-    gcrt::log("sonic: decoded startup module (%u bytes).\n", unpacked);
++    if (!gcrt::sacomp_decode(gcrt::host(src), remaining(src), remaining(dst), bytes))
++        gcrt::fatal("Invalid SaCompGC payload at %08x (header %08x, size word %08x)",
++                    src, gcrt::read32(src), gcrt::read32(src + 8));
++    const auto size = static_cast<std::uint32_t>(bytes.size());
++    gcrt::ram_will_write(dst - base, size);
++    std::memcpy(gcrt::host(dst), bytes.data(), size);
++    // The guest leaf leaves its stack scratch pointer in SDA on return.
++    gcrt::write32(scratch, c->r[1] - 72u);
++    gcrt::log("sonic: SaCompGC %08x -> %08x (%u bytes).\n", src, dst, size);
+ }
+ 
+ // Exact 46-word SDK __fill_mem leaf. The caller implements memset's return value.

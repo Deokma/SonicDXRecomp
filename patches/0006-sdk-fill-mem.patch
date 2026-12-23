@@ -1,0 +1,87 @@
+--- a/recompiler/natives.hpp
++++ b/recompiler/natives.hpp
+@@ -45,6 +45,7 @@
+ };
+ inline const std::vector<Native>& natives() {
+     static const std::vector<Native> table = {
++        {"SdkFillMem", 46, 0xb4b93c9bfcc80575ull},
+         {"Nop", 12, 0xe9a85c93393f51a2ull},   // dcbi
+         {"Nop", 13, 0xf61bc4c7797677cbull},   // dcbf, sc
+         {"Nop", 13, 0xb51ef5ff50c2888bull},   // dcbst, sc
+--- a/runtime/include/gcrt/recomp.h
++++ b/runtime/include/gcrt/recomp.h
+@@ -64,6 +64,7 @@
+ void gc_call_site(gc_ctx*, uint32_t pc);
+ /* Runtime replacements of recognised SDK functions (recompiler/natives.hpp). */
+ void hle_Nop(gc_ctx*);
++void hle_SdkFillMem(gc_ctx*);
+ void hle_PSMTXConcat(gc_ctx*);
+ void hle_PSVECAdd(gc_ctx*);
+ void hle_PSVECSubtract(gc_ctx*);
+--- a/runtime/src/natives.cpp
++++ b/runtime/src/natives.cpp
+@@ -102,6 +102,43 @@
+ 
+ extern "C" {
+ 
++// Exact 46-word SDK __fill_mem leaf. The caller implements memset's return value.
++void hle_SdkFillMem(gc_ctx* c) {
++    const std::uint32_t dst = c->r[3], n = c->r[5], byte = c->r[4] & 0xFF;
++    const auto offset = dst < 0xC0000000u ? dst - 0x80000000u : dst - 0xC0000000u;
++    const bool bulk = offset < gcrt::kRamSize && n <= gcrt::kRamSize - offset;
++    const auto prefix = n < 32 ? 0u : (0u - dst) & 3u;
++    const auto words = n < 32 ? 0u : (n - prefix) / 4u;
++    const std::uint32_t pattern = byte * 0x01010101u;
++    if (bulk) {
++        if (n) {
++            gcrt::ram_will_write(offset, n);
++            std::memset(gc_mem + dst, byte, n);
++        }
++    } else {
++        // Keep the guest's original store widths/order for IO, wrapping, and out-of-range RAM.
++        std::uint32_t j = 0;
++        for (; j < prefix; ++j) gc_st8(gc_mem, dst + j, byte);
++        for (; j < prefix + words * 4u; j += 4) gc_st32(gc_mem, dst + j, pattern);
++        for (; j < n; ++j) gc_st8(gc_mem, dst + j, byte);
++    }
++
++    c->r[4] = byte;
++    c->r[5] = 0;
++    c->r[6] = dst + n - 1;
++    c->r[7] = byte;
++    if (n >= 32) {
++        c->r[0] = byte ? (pattern & 0xFFFFFF00u) : 0u - dst;
++        c->r[3] = 0;
++        c->r[4] = dst + prefix + words * 4u - 4;
++        c->r[7] = pattern;
++    }
++    if (n) c->ca = 1;
++    c->cr[0] = c->cr[1] = 0;
++    c->cr[2] = 1;
++    c->cr[3] = c->so;
++}
++
+ void hle_sinf(gc_ctx* c) {
+     const Reduced r = trig_reduce(c);
+     const double f = r.fraction, s = r.square;
+--- a/backend/loader.cpp
++++ b/backend/loader.cpp
+@@ -85,6 +85,7 @@
+     {"gcbe_psq_l", (const void*)&gcbe_psq_l}, {"gcbe_psq_st", (const void*)&gcbe_psq_st},
+     {"gc_site", (const void*)&gc_site}, {"gc_call_site", (const void*)&gc_call_site},
+     {"gc_gp", (const void*)&gc_gp}, {"gc_gather_burst", (const void*)&gc_gather_burst},
++    {"hle_SdkFillMem", (const void*)&hle_SdkFillMem},
+     {"hle_Nop", (const void*)&hle_Nop}, {"hle_PSMTXConcat", (const void*)&hle_PSMTXConcat},
+     {"hle_PSVECAdd", (const void*)&hle_PSVECAdd}, {"hle_PSVECSubtract", (const void*)&hle_PSVECSubtract}, {"hle_PSVECScale", (const void*)&hle_PSVECScale}, {"hle_PSVECNormalize", (const void*)&hle_PSVECNormalize}, {"hle_PSVECSquareMag", (const void*)&hle_PSVECSquareMag}, {"hle_PSVECCrossProduct", (const void*)&hle_PSVECCrossProduct},
+     {"hle_PSVECMag", (const void*)&hle_PSVECMag}, {"hle_sinf", (const void*)&hle_sinf}, {"hle_cosf", (const void*)&hle_cosf}, {"hle_WriteMTXPS4x3", (const void*)&hle_WriteMTXPS4x3},
+--- a/backend/include/gcbe/blob.h
++++ b/backend/include/gcbe/blob.h
+@@ -8,7 +8,7 @@
+ #define GCBE_MAGIC 0x45424347u /* "GCBE" */
+ #define GCBE_VERSION 1u
+ /* Bumped whenever generated code changes; images from another translator are retranslated. */
+-#define GCBE_TRANSLATOR 40u
++#define GCBE_TRANSLATOR 41u
+ 
+ /* DISCOVERED: functions found in the DOL rather than taken from a symbol list. */
+ enum { GCBE_FLAG_VIRTUAL_TIME = 1u, GCBE_FLAG_DISCOVERED = 2u };

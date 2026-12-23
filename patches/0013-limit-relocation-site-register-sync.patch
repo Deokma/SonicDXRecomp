@@ -1,0 +1,81 @@
+--- a/recompiler/a64_backend.cpp
++++ b/recompiler/a64_backend.cpp
+@@ -317,7 +317,7 @@
+     void path(int target, unsigned flags, VSet uses = {}, VSet defs = {}, int callee = -1);
+     std::vector<VSet> observed(bool callers, bool callee_reads) const;
+     VSet sync(const Path& p) const {
+-        if (p.flags & P_SITE) return VSet::all();
++        if (p.flags & P_SITE) return p.defs;
+         return (p.flags & P_RET) ? ret_ : (p.flags & P_ABI) ? abi_ : mask_;
+     }
+     // Index of the translated function starting at target (-1: none).
+@@ -1400,22 +1400,48 @@
+ }
+ 
+ void Compiler::emit_site(std::uint32_t pc, Insn i) {
+-    VSet uses;
+-    const unsigned op = i.opcd();
+-    if (i.ra()) uses.add_i(V_R + i.ra());
+-    if (op == 24 || op == 25 || (op >= 36 && op <= 39) || op == 44 || op == 45) uses.add_i(V_R + i.rs());
+-    if (op >= 52 && op <= 55) uses.add_f(V_F + i.rs());
++    VSet uses, defs;
++    const unsigned op = i.opcd(), a = i.ra(), d = i.rd();
++    if (op == 24 || op == 25) {                  // ori/oris: RS -> RA (RA=0 is a GPR)
++        uses.add_i(V_R + d);
++        defs.add_i(V_R + a);
++    } else {
++        if (a) uses.add_i(V_R + a);
++        switch (op) {
++        case 14: case 15:
++        case 32: case 33: case 34: case 35: case 40: case 41: case 42: case 43:
++            defs.add_i(V_R + d);
++            break;
++        case 36: case 37: case 38: case 39: case 44: case 45:
++            uses.add_i(V_R + d);
++            break;
++        case 48: case 49: case 50: case 51:
++            defs.add_f(V_F + d);
++            defs.add_f(V_P + d);
++            break;
++        case 52: case 53: case 54: case 55:
++            uses.add_f(V_F + d);
++            break;
++        }
++        if (op >= 32 && op <= 55 && (op & 1)) defs.add_i(V_R + a);
++    }
+     if (analyzing_) cur().falls = false;
+-    // The helper interprets one instruction, not a guest ABI call. Its
+-    // operands and results may live in nonvolatile GPRs/FPRs or spill slots.
+-    path(kFall, P_FLUSH | P_RELOAD | P_SITE, uses);
++    path(kFall, P_RELOAD | P_SITE, uses, defs);
+     if (analyzing_) return;
++
++    // This helper executes one instruction. Unrelated guest registers must
++    // stay in their homes: a nested guest call can leave a stale copy of a
++    // nonvolatile value in gc_ctx even though it preserves the caller's home.
++    // Always write operands from their homes and reload only actual outputs.
+     VSet after = info_[k_ + 1].live_in;
+-    flush(flush_here());
++    VSet keep = keep_set() - defs;
++    flush(uses);
++    save(keep);
+     a_.movx(0, xc_);
+     a_.mov32(1, pc);
+     call_import(I_SITE);
+-    reload(after);
++    restore(keep);
++    reload(defs & after);
+ }
+ 
+ void Compiler::emit_runtime_call(Import fn, std::uint32_t pc, std::uint32_t word) {
+--- a/backend/include/gcbe/blob.h
++++ b/backend/include/gcbe/blob.h
+@@ -8,7 +8,7 @@
+ #define GCBE_MAGIC 0x45424347u /* "GCBE" */
+ #define GCBE_VERSION 1u
+ /* Bumped whenever generated code changes; images from another translator are retranslated. */
+-#define GCBE_TRANSLATOR 43u
++#define GCBE_TRANSLATOR 44u
+ 
+ /* DISCOVERED: functions found in the DOL rather than taken from a symbol list. */
+ enum { GCBE_FLAG_VIRTUAL_TIME = 1u, GCBE_FLAG_DISCOVERED = 2u };

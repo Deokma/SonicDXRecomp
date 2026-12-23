@@ -1,0 +1,31 @@
+--- a/frontend/src/frontend.cpp
++++ b/frontend/src/frontend.cpp
+@@ -582,11 +582,17 @@
+     std::uint8_t sha1[20];
+     std::vector<std::uint8_t> module_key = gcr::module_key(module_files);
+     gcbe::source_sha1(dol, module_key, sha1);
+-    const std::string path = cache + "/" + std::string(reinterpret_cast<const char*>(header.data()), 6) + ".gcbe";
+-    const bool cached = gcbe_cache_valid(path.c_str(), sha1, game.symbols ? 0 : GCBE_FLAG_DISCOVERED);
++    const bool use_virtual_time = std::getenv("GCRT_VIRTUAL_TIME") != nullptr;
++    // Keep diagnostic code separate from the normal game's disk cache.
++    const std::string path = cache + "/" + std::string(reinterpret_cast<const char*>(header.data()), 6)
++        + (use_virtual_time ? ".virtual.gcbe" : ".gcbe");
++    const std::uint32_t flags = (game.symbols ? 0 : GCBE_FLAG_DISCOVERED)
++        | (use_virtual_time ? GCBE_FLAG_VIRTUAL_TIME : 0);
++    const bool cached = gcbe_cache_valid(path.c_str(), sha1, flags);
+     log("%s: translation cache %s in %.0f ms\n", game.title, cached ? "valid" : "stale", (now_ns() - opened) / 1e6);
+     if (!cached) {
+         gcbe::Request request;
++        request.options.virtual_time = use_virtual_time;
+         if (!module_files.empty()) {
+             try {
+                 auto image = starlet::disc::open_disc_image(disc_path);
+@@ -833,6 +839,8 @@
+         std::uint64_t start = now_ns();
+         unsigned captures = 0;
+     };
++    // Use the same time origin here and in the guest retrace callback.
++    if (std::getenv("GCRT_VIRTUAL_TIME")) virtual_time = true;
+     static Stats stats;
+     static bool sampling = false;
+     options.retrace = [&, seconds, capture, capture_every, profile, profile_from, profile_gx, profile_gl](std::uint32_t xfb,

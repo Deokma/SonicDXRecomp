@@ -1,0 +1,54 @@
+--- a/runtime/src/exi.cpp
++++ b/runtime/src/exi.cpp
+@@ -12,6 +12,7 @@
+ #include <atomic>
+ #include <condition_variable>
+ #include <cstdio>
++#include <cstdlib>
+ #include <cstring>
+ #include <ctime>
+ #include <functional>
+@@ -39,8 +40,28 @@
+     std::uint32_t command = 0, position = 0;
+     unsigned header = 0;
+     std::string uart;
++    std::vector<std::uint8_t> font_rom;
++
++    void load_font(const std::string& path, std::size_t offset, std::size_t limit) {
++        FILE* file = std::fopen(path.c_str(), "rb");
++        if (!file) return;
++        std::vector<std::uint8_t> bytes(limit + 1);
++        const auto count = std::fread(bytes.data(), 1, bytes.size(), file);
++        const bool ok = count > 0 && count <= limit && std::feof(file) && !std::ferror(file);
++        std::fclose(file);
++        if (!ok) return;
++        if (font_rom.empty()) font_rom.resize(2 * 1024 * 1024);
++        std::memcpy(font_rom.data() + offset, bytes.data(), count);
++        log("EXI: loaded free font (%zu bytes) at 0x%zx\n", count, offset);
++    }
+ 
+     IplChip() {
++        // Optional free font replacements only; no console boot ROM is needed.
++        if (const char* dir = std::getenv("GCRT_IPL_FONTS"); dir && *dir) {
++            const std::string root = std::string(dir) + "/";
++            load_font(root + "font_japanese.bin", 0x1aff00, 0x1fcf00 - 0x1aff00);
++            load_font(root + "font_western.bin", 0x1fcf00, 0x200000 - 0x1fcf00);
++        }
+         sram[0x12] = 0;      // language: English
+         sram[0x13] = 0x04;   // flags: stereo
+         checksum();
+@@ -97,8 +118,12 @@
+                 out[i] = at < 64 ? sram[at] : 0;
+             }
+         } else if (!(command & 0x20000000u)) {
+-            // IPL ROM: no image is shipped; reads return zeros.
+-            position += static_cast<std::uint32_t>(n);
++            // EXI encodes the IPL byte address in bits 6..30.
++            const std::uint32_t address = (command & 0x7fffffffu) >> 6;
++            for (std::size_t i = 0; i < n; ++i, ++position) {
++                const auto at = static_cast<std::size_t>(address) + position;
++                if (at < font_rom.size()) out[i] = font_rom[at];
++            }
+         }
+     }
+ };

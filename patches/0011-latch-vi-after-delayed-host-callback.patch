@@ -1,0 +1,83 @@
+--- a/runtime/src/vi.cpp
++++ b/runtime/src/vi.cpp
+@@ -22,6 +22,7 @@
+     std::uint64_t epoch = 0;
+     EventId next = 0;
+     std::uint32_t last_line = 0;
++    std::uint64_t last_scan = 0;
+     std::uint64_t fields = 0;
+     RetraceHook hook;
+     std::uint32_t wait_site = 0;   // nonzero: slip
+@@ -104,13 +105,17 @@
+         return found;
+     }
+ 
+-    bool due(std::uint32_t line) const {
++    bool crossed(std::uint32_t vct, std::uint32_t line, bool full_frame) const {
++        if (!vct || vct > lines()) return false;
++        if (full_frame || vct == line) return true;
++        return last_line <= line ? (vct > last_line && vct <= line)
++                                 : (vct > last_line || vct <= line);
++    }
++
++    bool due(std::uint32_t line, bool full_frame) const {
+         for (int n = 0; n < 4; ++n) {
+-            std::uint16_t hi = regs[0x18 + n * 2];
+-            if (!(hi & 0x1000)) continue;
+-            std::uint32_t vct = hi & 0x3FF;
+-            if (last_line <= line ? (vct > last_line && vct <= line) : (vct > last_line || vct <= line)) return true;
+-            if (vct == line) return true;
++            const std::uint16_t hi = regs[0x18 + n * 2];
++            if ((hi & 0x1000) && crossed(hi & 0x3FF, line, full_frame)) return true;
+         }
+         return false;
+     }
+@@ -126,9 +131,11 @@
+             }
+             held = false;
+             behind = waiting ? std::min(now - held_at, kCatchUp) : 0;
+-            epoch += now - held_at - behind;
++            const std::uint64_t slip = now - held_at - behind;
++            epoch += slip;
++            last_scan += slip;
+             if (waiting) seen_waiting = now;
+-        } else if (wait_site && due(current_line(now))) {
++        } else if (wait_site && due(current_line(now), now - last_scan >= frame_ns())) {
+             if (engine_waiting()) {
+                 seen_waiting = now;
+                 behind = 0;
+@@ -140,19 +147,22 @@
+             }
+         }
+         std::uint32_t line = current_line(now);
++        // A late host callback can span an entire revolution of the beam. The
++        // modulo line alone then cannot distinguish a wrap from no progress.
++        // Set each crossed latch once; do not replay synthetic field callbacks.
++        const bool full_frame = now - last_scan >= frame_ns();
+         bool any = false;
+         for (int n = 0; n < 4; ++n) {
+             std::uint16_t& hi = regs[0x18 + n * 2];
+             if (!(hi & 0x1000)) continue;
+             std::uint32_t vct = hi & 0x3FF;
+-            // Lines passed since the last check, allowing for the frame wrapping.
+-            bool passed = last_line <= line ? (vct > last_line && vct <= line) : (vct > last_line || vct <= line);
+-            if (passed || vct == line) {
++            if (crossed(vct, line, full_frame)) {
+                 hi |= 0x8000;
+                 any = true;
+             }
+         }
+         last_line = line;
++        last_scan = now;
+         if (any) {
+             ++fields;
+             interrupts_changed();
+@@ -182,7 +192,7 @@
+         vi.wait_site = retrace_wait;
+         log("gcrt: VI retrace slips until the guest waits at %08x (GCRT_VI=lock keeps it on the clock)\n", retrace_wait);
+     }
+-    vi.epoch = now_ns();
++    vi.epoch = vi.last_scan = now_ns();
+     vi.hook = std::move(hook);
+     register_device(0x2000, 0x1000, &vi);
+     vi.arm();

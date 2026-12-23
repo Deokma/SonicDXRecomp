@@ -1,0 +1,22 @@
+--- a/recompiler/a64_backend.cpp
++++ b/recompiler/a64_backend.cpp
+@@ -1417,7 +1417,8 @@
+             break;
+         case 48: case 49: case 50: case 51:
+             defs.add_f(V_F + d);
+-            defs.add_f(V_P + d);
++            // lfs(u) replicates into PS1. lfd(u) only writes the double in PS0.
++            if (op == 48 || op == 49) defs.add_f(V_P + d);
+             break;
+         case 52: case 53: case 54: case 55:
+             uses.add_f(V_F + d);
+--- a/backend/include/gcbe/blob.h
++++ b/backend/include/gcbe/blob.h
+@@ -8,6 +8,6 @@
+ #define GCBE_MAGIC 0x45424347u /* "GCBE" */
+ #define GCBE_VERSION 1u
+ /* Bumped whenever generated code changes; images from another translator are retranslated. */
+-#define GCBE_TRANSLATOR 44u
++#define GCBE_TRANSLATOR 45u
+ 
+ /* DISCOVERED: functions found in the DOL rather than taken from a symbol list. */

@@ -1,0 +1,217 @@
+--- a/backend/modules.cpp
++++ b/backend/modules.cpp
+@@ -227,11 +227,20 @@
+ }
+ 
+ // Fixed-layout REL startup leaf: use the same local-code digest as the module cache.
+-bool sonic_heap_init(const Module& m) {
++bool sonic_main_hooks(const Module& m) {
+     constexpr std::uint32_t pc = 0x803DB1B0u, size = 0xA4u;
+     if (m.id != 1 || m.prolog != 0x804C4030u) return false;
+     for (const auto& site : m.sites)
+         if (site.address >= pc && site.address < pc + size) return false;
++    // Require the GXSE8P task frame layout and selection call as well.
++    // The address loaded by lis/addi is relocated by the game.
++    const auto* yield = guest_ram(0x802cdba4u, 0x1f8);
++    if (!yield || be32(yield) != 0x9421fe70u ||
++        (be32(yield + 0x94) >> 16) != 0x3dc0u ||
++        (be32(yield + 0x98) >> 16) != 0x39ceu ||
++        be32(yield + 0xa4) != 0x48000b5du ||
++        be32(yield + 0x148) != 0x4e800420u ||
++        be32(yield + 0x1f4) != 0x4e800420u) return false;
+     const auto* code = guest_ram(pc, size);
+     if (!code) return false;
+     static constexpr std::uint8_t expected[20] = {0xaf, 0x74, 0x02, 0xc0, 0xcc, 0xfb, 0xc4, 0xbe, 0x0e, 0xe8, 0x7f, 0x17, 0x31, 0x15, 0x6f, 0xd5, 0xec, 0x50, 0x6f, 0x5a};
+@@ -247,16 +256,21 @@
+     if (!module_dol(guest_ram, module, dol, error)) gcrt::fatal("%s", error.c_str());
+     std::uint8_t sha[20];
+     sha1(dol.data(), dol.size(), sha);
+-    const bool native_heap = sonic_heap_init(module);
++    const bool native_sonic = sonic_main_hooks(module);
+     char name[80];
+-    std::snprintf(name, sizeof name, "/module-%u-%016llx%s.gcbe", module.id, static_cast<unsigned long long>(key), native_heap ? "-heap1" : "");
++    std::snprintf(name, sizeof name, "/module-%u-%016llx%s.gcbe", module.id, static_cast<unsigned long long>(key), native_sonic ? "-tasks1" : "");
+     const std::string path = cache_dir + name;
+     const std::uint32_t flags = GCBE_FLAG_DISCOVERED | (gcrt::virtual_time ? GCBE_FLAG_VIRTUAL_TIME : 0);
+     if (!gcbe_cache_valid(path.c_str(), sha, flags)) {
+         Request request;
+         request.dol_bytes = std::move(dol);
+         request.out = path;
+-        if (native_heap) request.module_hle = {{0x803DB1B0u, "SonicHeapInit"}};
++        if (native_sonic) {
++            request.module_hle = {{0x803DB1B0u, "SonicHeapInit"},
++                                  {0x802cdba4u, "SonicYield"},
++                                  {0x802cdcf0u, "SonicStart"}};
++            request.module_entries.push_back({0x802ce7a4u, true});
++        }
+         request.options.virtual_time = gcrt::virtual_time;
+         for (const auto& site : module.sites) request.options.sites.push_back(site.address);
+         // Reached only through sites once they are translated as such.
+--- a/backend/loader.cpp
++++ b/backend/loader.cpp
+@@ -26,6 +26,9 @@
+ #endif
+ 
+ extern "C" {
++
++void hle_SonicYield(gc_ctx*);
++void hle_SonicStart(gc_ctx*);
+ 
+ uint64_t gcbe_io_read64(uint32_t ea) { return (uint64_t(gc_io_read32(ea)) << 32) | gc_io_read32(ea + 4); }
+ 
+@@ -87,6 +90,8 @@
+     {"gc_gp", (const void*)&gc_gp}, {"gc_gather_burst", (const void*)&gc_gather_burst},
+     {"hle_SonicMainSaComp", (const void*)&hle_SonicMainSaComp},
+     {"hle_SdkFillMem", (const void*)&hle_SdkFillMem},
++    {"hle_SonicYield", (const void*)&hle_SonicYield},
++    {"hle_SonicStart", (const void*)&hle_SonicStart},
+     {"hle_SonicHeapInit", (const void*)&hle_SonicHeapInit},
+     {"hle_Nop", (const void*)&hle_Nop}, {"hle_PSMTXConcat", (const void*)&hle_PSMTXConcat},
+     {"hle_PSVECAdd", (const void*)&hle_PSVECAdd}, {"hle_PSVECSubtract", (const void*)&hle_PSVECSubtract}, {"hle_PSVECScale", (const void*)&hle_PSVECScale}, {"hle_PSVECNormalize", (const void*)&hle_PSVECNormalize}, {"hle_PSVECSquareMag", (const void*)&hle_PSVECSquareMag}, {"hle_PSVECCrossProduct", (const void*)&hle_PSVECCrossProduct},
+--- a/runtime/src/os.cpp
++++ b/runtime/src/os.cpp
+@@ -52,6 +52,7 @@
+     gc_jmp pending{};
+     int pending_value = 1;
+     bool has_pending = false;
++    bool sonic = false, retired = false;
+     bool jmp = false;   // started by gclongjmp
+ };
+ 
+@@ -63,6 +64,13 @@
+     bool armed = false;                  // set at the call site, taken by gcsetjmp
+     std::uint32_t jmp_lr = 0, jmp_sp = 0;   // what gcsetjmp stored in the buffer
+ };
++
++struct SonicSuspend {
++    Fiber* fiber;
++    std::uint32_t frame;
++    std::uint32_t pc;
++};
++std::unordered_map<std::uint32_t, SonicSuspend> sonic_waiting;
+ 
+ Fiber boot;
+ Fiber* current = &boot;
+@@ -123,12 +131,16 @@
+     if (f == current || f == &boot) return;
+     for (auto it = resumes.begin(); it != resumes.end();)
+         it = it->second.fiber == f ? resumes.erase(it) : std::next(it);
++    for (auto it = sonic_waiting.begin(); it != sonic_waiting.end();)
++        it = it->second.fiber == f ? sonic_waiting.erase(it) : std::next(it);
+     munmap(f->stack, kFiberStack);
+     delete f;
+     --fibers;
+ }
+ 
+ bool referenced(const Fiber* f) {
++    for (const auto& [task, r] : sonic_waiting)
++        if (r.fiber == f) return true;
+     for (const auto& [key, r] : resumes)
+         if (r.fiber == f) return true;
+     return false;
+@@ -143,7 +155,8 @@
+ void arrived() {
+     Fiber* f = left;
+     left = nullptr;
+-    reap(f);
++    if (f && f->retired) release(f);
++    else reap(f);
+ }
+ 
+ // A new resume point at key on the current fiber, replacing the previous one.
+@@ -203,6 +216,58 @@
+         self->has_pending = false;
+         gcrt_longjmp(&jb, self->pending_value);
+     }
++}
++
++// Sonic's task list is separate from the SDK thread list. Its yield routine
++// saves a PPC frame, changes the current task, then branches to the saved PC.
++// Preserve the corresponding native call chain at the same time.
++constexpr std::uint32_t kSonicFrame = 0x190;
++void sonic_check(std::uint32_t address, std::uint32_t size) {
++    if (address < 0x80000000u || address - 0x80000000u > kRamSize - size)
++        fatal("Sonic task state outside MEM1: %08x", address);
++}
++
++std::uint32_t sonic_task() {
++    // Relocated lis/addi pair in the GXSE8P scheduler.
++    const auto global = (read32(0x802cdc38u) << 16) +
++                        static_cast<std::int16_t>(read32(0x802cdc3cu));
++    sonic_check(global, 4);
++    const auto task = read32(global);
++    sonic_check(task, 0x18);
++    return task;
++}
++
++void sonic_load(gc_ctx* c, std::uint32_t frame) {
++    c->r[1] = frame + kSonicFrame;
++    for (unsigned i = 2; i < 32; ++i) c->r[i] = read32(frame + i * 4);
++    for (unsigned i = 0; i < 32; ++i) c->f[i] = gc_u2d(gc_ld64(gc_mem, frame + 0x88 + i * 8));
++    c->lr = read32(frame + 0x194);
++    c->r[0] = c->ctr = read32(frame + 0x188);
++}
++
++void sonic_dispatch(gc_ctx* c, std::uint32_t task) {
++    const auto frame = read32(task + 0x10);
++    sonic_check(frame, kSonicFrame + 8);
++    const auto pc = read32(frame + 0x188);
++    auto it = sonic_waiting.find(task);
++    if (it != sonic_waiting.end()) {
++        const auto saved = it->second;
++        sonic_waiting.erase(it);
++        if (saved.frame == frame && saved.pc == pc) {
++            switch_to(saved.fiber);
++            return;
++        }
++        // A newly initialized task can reuse a previous stack allocation.
++        if (saved.fiber->sonic && saved.fiber != current) release(saved.fiber);
++    }
++    Fiber* next = new_fiber();
++    next->sonic = true;
++    next->regs = *c;
++    sonic_load(&next->regs, frame);
++    next->entry = pc;
++    next->exit_lr = next->regs.lr;
++    if (verbosity > 1) log("Sonic task %08x starts at %08x, exit %08x\n", task, pc, next->exit_lr);
++    switch_to(next);
+ }
+ 
+ // Resumes r with value as setjmp's result, on this fiber or by switching to its own.
+@@ -406,6 +471,36 @@
+     r.regs = c;
+     r.armed = true;
+     return &r.jb;
++}
++
++void hle_SonicYield(gc_ctx* c) {
++    const auto task = sonic_task();
++    const auto frame = c->r[1] - kSonicFrame;
++    sonic_check(frame, kSonicFrame + 8);
++    write32(frame, c->r[1]);
++    write32(frame + 0x188, c->lr);
++    write32(frame + 0x194, c->lr);
++    for (unsigned i = 2; i < 32; ++i) write32(frame + 4 * i, c->r[i]);
++    for (unsigned i = 0; i < 32; ++i) gc_st64(gc_mem, frame + 0x88 + 8 * i, gc_d2u(c->f[i]));
++    write32(task + 0x10, frame);
++
++    // Keep the game's own task-selection policy, including child tasks.
++    c->r[1] = frame;
++    c->lr = 0x802cdc4cu;
++    gc_call(c, 0x802ce7a4u);
++    const auto next = sonic_task();
++    if (next != task) {
++        sonic_waiting[task] = {current, frame, read32(frame + 0x188)};
++        sonic_dispatch(c, next);
++    }
++    sonic_load(c, frame);
++}
++
++void hle_SonicStart(gc_ctx* c) {
++    // A restore without a save leaves the current task for good.
++    if (current->sonic) current->retired = true;
++    sonic_dispatch(c, sonic_task());
++    fatal("resumed an exited Sonic task");
+ }
+ 
+ void hle_OSSaveContext(gc_ctx* c) {

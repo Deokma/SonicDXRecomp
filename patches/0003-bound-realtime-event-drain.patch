@@ -1,0 +1,24 @@
+--- a/runtime/src/events.cpp
++++ b/runtime/src/events.cpp
+@@ -88,7 +88,11 @@
+ }
+ 
+ bool run_due_events() {
+-    if (!virtual_time && now_ns() < next_due.load(std::memory_order_acquire)) return false;
++    // In host time, callbacks can run long enough for more periodic events to
++    // become due. Use a fixed cutoff so a slow host returns to the guest
++    // instead of continually catching up inside the same safepoint.
++    const std::uint64_t cutoff = virtual_time ? 0 : now_ns();
++    if (!virtual_time && cutoff < next_due.load(std::memory_order_acquire)) return false;
+     bool any = false;
+     struct Rearm {
+         ~Rearm() {
+@@ -100,7 +104,7 @@
+         std::function<void()> fn;
+         {
+             std::lock_guard<std::mutex> lock(mu);
+-            if (queue.empty() || queue.back().when > now_ns()) break;
++            if (queue.empty() || queue.back().when > (virtual_time ? now_ns() : cutoff)) break;
+             fn = std::move(queue.back().fn);
+             queue.pop_back();
+             note_next_due();

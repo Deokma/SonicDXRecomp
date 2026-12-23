@@ -1,0 +1,15 @@
+--- a/runtime/src/dsp.cpp
++++ b/runtime/src/dsp.cpp
+@@ -143,5 +143,11 @@
+         recorder.microcode(hash, iram_mmem, iram_length, static_cast<std::uint16_t>(init_vector));
+         mail_thread = std::this_thread::get_id();
+-        ucode = starlet::dsp::create_microcode(hash, *out, model_options());
++        // GXSE8P uses a variant of the SDK AX task. Keep the actual upload
++        // identity for recordings and diagnostics. Only reuse the model for
++        // the specific task tested with this port.
++        const bool sonic_ax = hash == 0x37d7cc37u && iram_length == 7968 &&
++                              init_vector == 0x10;
++        const auto model_hash = sonic_ax ? starlet::dsp::kAxHash : hash;
++        ucode = starlet::dsp::create_microcode(model_hash, *out, model_options());
+         log("DSP: microcode %08x (%u bytes at %08x, entry %04x): %s\n", hash, iram_length, iram_mmem, init_vector,
+             ucode ? ucode->name() : "no model");

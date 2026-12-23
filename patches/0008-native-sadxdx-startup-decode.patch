@@ -1,0 +1,148 @@
+--- a/runtime/src/natives.cpp
++++ b/runtime/src/natives.cpp
+@@ -4,6 +4,7 @@
+ // multiply-adds as the translated code issues them (addend, then the two factors).
+ #include "gcrt/recomp.h"
+ #include "gcrt/runtime.hpp"
++#include "gcrt/sacomp.hpp"
+ 
+ #include "gcrt/dsp.hpp"
+ 
+@@ -102,6 +103,27 @@
+ 
+ extern "C" {
+ 
++// Only installed for the exact GXSE8P decompression leaf, with the original
++// startup packed/unpacked lengths. Bound both guest RAM spans before copying.
++void hle_SonicMainSaComp(gc_ctx* c) {
++    constexpr std::uint32_t packed = 2139000, unpacked = 4638756;
++    const auto src = c->r[3], dst = c->r[4];
++    const auto valid = [](std::uint32_t addr, std::uint32_t n) {
++        const auto off = addr - 0x80000000u;
++        return off < gcrt::kRamSize && n <= gcrt::kRamSize - off;
++    };
++    if (!valid(src, packed) || !valid(dst, unpacked) || !valid(c->r[13] - 32176u, 4))
++        gcrt::fatal("Sonic main module buffers are outside MEM1");
++    std::vector<std::uint8_t> bytes;
++    if (!gcrt::sacomp_decode(gcrt::host(src), packed, unpacked, bytes) || bytes.size() != unpacked)
++        gcrt::fatal("Sonic main module does not match the supported GXSE8P stream");
++    gcrt::ram_will_write(dst - 0x80000000u, unpacked);
++    std::memcpy(gcrt::host(dst), bytes.data(), bytes.size());
++    // The guest leaf keeps a pointer to its (now returned) stack scratch in SDA.
++    gcrt::write32(c->r[13] - 32176u, c->r[1] - 72u);
++    gcrt::log("sonic: decoded startup module (%u bytes).\n", unpacked);
++}
++
+ // Exact 46-word SDK __fill_mem leaf. The caller implements memset's return value.
+ void hle_SdkFillMem(gc_ctx* c) {
+     const std::uint32_t dst = c->r[3], n = c->r[5], byte = c->r[4] & 0xFF;
+--- a/runtime/include/gcrt/recomp.h
++++ b/runtime/include/gcrt/recomp.h
+@@ -65,6 +65,7 @@
+ /* Runtime replacements of recognised SDK functions (recompiler/natives.hpp). */
+ void hle_SonicHeapInit(gc_ctx*);
+ void hle_Nop(gc_ctx*);
++void hle_SonicMainSaComp(gc_ctx*);
+ void hle_SdkFillMem(gc_ctx*);
+ void hle_PSMTXConcat(gc_ctx*);
+ void hle_PSVECAdd(gc_ctx*);
+--- a/backend/loader.cpp
++++ b/backend/loader.cpp
+@@ -85,6 +85,7 @@
+     {"gcbe_psq_l", (const void*)&gcbe_psq_l}, {"gcbe_psq_st", (const void*)&gcbe_psq_st},
+     {"gc_site", (const void*)&gc_site}, {"gc_call_site", (const void*)&gc_call_site},
+     {"gc_gp", (const void*)&gc_gp}, {"gc_gather_burst", (const void*)&gc_gather_burst},
++    {"hle_SonicMainSaComp", (const void*)&hle_SonicMainSaComp},
+     {"hle_SdkFillMem", (const void*)&hle_SdkFillMem},
+     {"hle_SonicHeapInit", (const void*)&hle_SonicHeapInit},
+     {"hle_Nop", (const void*)&hle_Nop}, {"hle_PSMTXConcat", (const void*)&hle_PSMTXConcat},
+--- a/backend/include/gcbe/blob.h
++++ b/backend/include/gcbe/blob.h
+@@ -8,7 +8,7 @@
+ #define GCBE_MAGIC 0x45424347u /* "GCBE" */
+ #define GCBE_VERSION 1u
+ /* Bumped whenever generated code changes; images from another translator are retranslated. */
+-#define GCBE_TRANSLATOR 41u
++#define GCBE_TRANSLATOR 42u
+ 
+ /* DISCOVERED: functions found in the DOL rather than taken from a symbol list. */
+ enum { GCBE_FLAG_VIRTUAL_TIME = 1u, GCBE_FLAG_DISCOVERED = 2u };
+--- a/recompiler/natives.hpp
++++ b/recompiler/natives.hpp
+@@ -45,6 +45,7 @@
+ };
+ inline const std::vector<Native>& natives() {
+     static const std::vector<Native> table = {
++        {"SonicMainSaComp", 101, 0x1a30b02d209b50c4ull},
+         {"SdkFillMem", 46, 0xb4b93c9bfcc80575ull},
+         {"Nop", 12, 0xe9a85c93393f51a2ull},   // dcbi
+         {"Nop", 13, 0xf61bc4c7797677cbull},   // dcbf, sc
+--- /dev/null
++++ b/runtime/include/gcrt/sacomp.hpp
+@@ -0,0 +1,66 @@
++#pragma once
++
++#include <cstddef>
++#include <cstdint>
++#include <cstring>
++#include <vector>
++
++namespace gcrt {
++
++// SaCompGC: 16-byte header, BE words consumed from the low bits. At a
++// token split across a word boundary, the bits remaining in the old word
++// become the high part of that read. No ROM data is built into the decoder.
++inline bool sacomp_decode(const std::uint8_t* src, std::size_t size, std::size_t limit,
++                          std::vector<std::uint8_t>& out) {
++    out.clear();
++    if (size < 16 || std::memcmp(src, "SaCompGC", 8) != 0) return false;
++    const auto be32 = [](const std::uint8_t* p) {
++        return std::uint32_t(p[0]) << 24 | std::uint32_t(p[1]) << 16 |
++               std::uint32_t(p[2]) << 8 | std::uint32_t(p[3]);
++    };
++    const std::uint32_t length = be32(src + 8) & 0x0fffffffu;
++    const unsigned distance_bits = src[12], length_bits = src[13];
++    if (!length || length > limit || distance_bits == 0 || distance_bits > 16 ||
++        length_bits == 0 || length_bits > 16) return false;
++    std::size_t at = 16;
++    std::uint32_t word = 0;
++    unsigned left = 0;
++    const auto bits = [&](unsigned count, std::uint32_t& result) {
++        const auto mask = [](unsigned n) { return (1u << n) - 1u; };
++        if (count <= left) {
++            result = word & mask(count);
++            word >>= count;
++            left -= count;
++            return true;
++        }
++        if (size - at < 4) return false;
++        const unsigned needed = count - left;
++        result = word << needed;
++        word = be32(src + at);
++        at += 4;
++        result |= word & mask(needed);
++        word >>= needed;
++        left = 32 - needed;
++        return true;
++    };
++    std::vector<std::uint8_t> decoded;
++    decoded.reserve(length);
++    while (decoded.size() < length) {
++        std::uint32_t literal, value;
++        if (!bits(1, literal)) return false;
++        if (literal) {
++            if (!bits(8, value)) return false;
++            decoded.push_back(static_cast<std::uint8_t>(value));
++        } else {
++            std::uint32_t count;
++            if (!bits(distance_bits, value) || !bits(length_bits, count)) return false;
++            const std::size_t distance = std::size_t(value) + 1, bytes = std::size_t(count) + 2;
++            if (distance > decoded.size() || bytes > length - decoded.size()) return false;
++            for (std::size_t i = 0; i < bytes; ++i) decoded.push_back(decoded[decoded.size() - distance]);
++        }
++    }
++    out.swap(decoded);
++    return true;
++}
++
++} // namespace gcrt
