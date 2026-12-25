@@ -13,7 +13,19 @@ if [[ -f "$GAMEDIR/log.txt" ]]; then
     mv -f -- "$GAMEDIR/log.txt" "$GAMEDIR/log.previous.txt" || exit 2
 fi
 exec >"$GAMEDIR/log.txt" 2>&1
-printf '[%s] Sonic Adventure DX R11 author preview start\n' "$(date -u +%FT%TZ)"
+printf '[%s] Sonic Adventure DX start\n' "$(date -u +%FT%TZ)"
+# Install the bundled portrait cover on first launch, without replacing custom artwork.
+if [[ -f "$GAMEDIR/cover.png" ]]; then
+    for catalog in "/run/muos/storage/info/catalogue/External - Ports" "/mnt/mmc/MUOS/info/catalogue/External - Ports" "/mnt/sdcard/MUOS/info/catalogue/External - Ports"; do
+        [[ -d "$catalog/box" ]] || continue
+        for type in box grid; do
+            [[ -d "$catalog/$type" ]] || continue
+            target="$catalog/$type/Sonic Adventure DX.png"
+            if [[ ! -e "$target" ]]; then cp -n -- "$GAMEDIR/cover.png" "$target" || printf 'Artwork copy failed: %s\n' "$target"; fi
+        done
+        break
+    done
+fi
 printf 'kernel: %s\n' "$(uname -smr)"
 printf 'firmware: %s\n' "${CFW_NAME:-unknown}"
 getconf GNU_LIBC_VERSION 2>/dev/null || true
@@ -63,6 +75,15 @@ else
     unset GCRT_DSP_LLE
 fi
 unset GCRT_VIRTUAL_TIME
+SHADER_CACHE="$GAMEDIR/shader-cache"
+if [[ "${SONIC_LOW_POWER:-0}" == 1 || -f "$GAMEDIR/conf/low-power" ]]; then
+    export GCRT_RENDER_DIVISOR=2
+    SHADER_CACHE="$GAMEDIR/shader-cache-low-power"
+    mkdir -p -- "$SHADER_CACHE" || fail "Cannot write low-power shader cache"
+    printf '%s\n' 'Graphics: low-power (half-resolution EFB; native guest timing)'
+else
+    unset GCRT_RENDER_DIVISOR
+fi
 # Leave the firmware's GLES driver in place. Optional packaged libraries are port-specific.
 if [[ -d "$GAMEDIR/libs.aarch64" ]]; then
     export LD_LIBRARY_PATH="$GAMEDIR/libs.aarch64${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
@@ -77,10 +98,14 @@ printf 'firmware after PortMaster: %s; DSP: %s; SDL controller mapping: %s\n' "$
 printf 'disc: %s; bytes: %s\n' "${DISC##*/}" "$(stat -c %s -- "$DISC" 2>/dev/null || echo unknown)"
 if [[ "${SONIC_DEBUG:-0}" == 1 || -f "$GAMEDIR/conf/debug" ]]; then
     source "$GAMEDIR/diagnostics.sh" || fail "Debug helper missing"
-    sonic_debug_run "$BINARY" "$DISC" "$GAMEDIR/saves" "$GAMEDIR/shader-cache"
+    SONIC_DIAGNOSTICS_TRACE=1 sonic_debug_run "$BINARY" "$DISC" "$GAMEDIR/saves" "$SHADER_CACHE"
+    rc=$?
+elif [[ "${SONIC_PERF:-0}" == 1 || -f "$GAMEDIR/conf/performance" ]]; then
+    source "$GAMEDIR/diagnostics.sh" || fail "Performance helper missing"
+    SONIC_DIAGNOSTICS_TRACE=0 sonic_debug_run "$BINARY" "$DISC" "$GAMEDIR/saves" "$SHADER_CACHE"
     rc=$?
 else
-    "$BINARY" "$DISC" "$GAMEDIR/saves" "$GAMEDIR/shader-cache"
+    "$BINARY" "$DISC" "$GAMEDIR/saves" "$SHADER_CACHE"
     rc=$?
 fi
 printf '[%s] game exit status=%d\n' "$(date -u +%FT%TZ)" "$rc"

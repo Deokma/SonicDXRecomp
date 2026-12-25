@@ -1,0 +1,54 @@
+--- a/third_party/starlet/src/gx/transform.cpp
++++ b/third_party/starlet/src/gx/transform.cpp
+@@ -728,7 +728,13 @@
+     g << ",gx_eye.z*u_projection[1].x+u_projection[1].y," << (p.orthographic ? "1.0" : "-gx_eye.z") << ");\n";
+     // No gl_PointSize: only triangles are rasterized, and Mali r20 makes every triangle
+     // draw of a point-size-writing stage cost ~3x the CPU time in the driver.
+-    g << "    gx_gles_clip = vec4(gx_clip.xy,2.0*gx_clip.z+gx_clip.w,gx_clip.w);\n    gl_Position = gx_gles_clip;\n";
++    // A GX projection stored in single precision can put an intended near-plane vertex
++    // one or two ULPs outside after mapping [-w,0] to the GLES clip range [-w,w].
++    // Snap only this rounding-sized overshoot; preserve interior and genuinely clipped vertices.
++    g << "    gx_gles_clip = vec4(gx_clip.xy,2.0*gx_clip.z+gx_clip.w,gx_clip.w);\n"
++         "    if (gx_gles_clip.w > 0.0 && gx_gles_clip.z < -gx_gles_clip.w && gx_gles_clip.z >= -1.000001*gx_gles_clip.w)\n"
++         "        gx_gles_clip.z = -gx_gles_clip.w;\n"
++         "    gl_Position = gx_gles_clip;\n";
+     if (fog) {
+         // The window depth GL maps this vertex to: gl_FragCoord.z wherever the draw's depth is constant.
+         const auto fog_glsl = fast_fog_glsl(fog, "gxFogZ");
+--- a/third_party/starlet/tests/gx/transform_tests.cpp
++++ b/third_party/starlet/tests/gx/transform_tests.cpp
+@@ -411,6 +411,25 @@
+     require(validate_transform_vertices(*empty_transform.snapshot,*empty_vertices.snapshot,static_cast<TransformArithmetic>(0)).error==TransformError::unsupported_arithmetic,
+             "diagnostic rejects unknown arithmetic even for empty geometry");
+ }
++// Exact coefficients of a perspective quad authored at the near plane. The
++// rounded GX projection plus GLES depth remapping overshoots by two ULPs.
++void near_plane_rounding() {
++    const std::uint32_t p4_word = 0xb9ec45af, p5_word = 0xbf800ec5;
++    float p4, p5; std::memcpy(&p4,&p4_word,4); std::memcpy(&p5,&p5_word,4);
++    const float w = 1.0f;
++    volatile float gx_z = -p4 + p5;
++    const float z = 2.0f*gx_z+w;
++    require(z < -w && z >= -1.000001f*w,"GX near-plane coefficient rounding fixture");
++    const auto snap=[](float depth,float cw) { return cw>0 && depth < -cw && depth >= -1.000001f*cw ? -cw : depth; };
++    require(snap(z,w)==-w,"near-plane overshoot must be accepted");
++    require(snap(-1.01f,w)==-1.01f && snap(-0.99f,w)==-0.99f && snap(-2.0f,-1.0f)==-2.0f,
++            "real clipping and valid vertices must be unchanged");
++    Fixture f; f.xf(0x1026,0); f.projection({1,0,1,0,p4,p5});
++    const auto c=f.capture(vertex()); ok(c);
++    const auto generated=generate_transform_glsl(c.snapshot->pipeline,TransformArithmetic::float32_candidate_v1); ok(generated);
++    require(generated.source.find("gx_gles_clip.z < -gx_gles_clip.w && gx_gles_clip.z >= -1.000001*gx_gles_clip.w")!=std::string::npos &&
++            generated.source.find("gx_gles_clip.z = -gx_gles_clip.w;")!=std::string::npos,"generated GX vertex shader includes bounded clip correction");
++}
+ void write_bytes(const std::string& path,const std::vector<std::uint8_t>& bytes) {
+     std::ofstream stream(path,std::ios::binary); stream.write(reinterpret_cast<const char*>(bytes.data()),static_cast<std::streamsize>(bytes.size()));
+     require(bool(stream),"write fixture bytes");
+@@ -572,7 +591,7 @@
+ }
+ int main(int argc,char** argv) {
+     try {
+-        clip_disabled_domain(); unused_raster_colors(); projection_and_aliases(); texture_coordinates(); emboss(); instanced_variant(); latched_normals(); lighting(); prepared_lighting_channels(); failures_and_keys();
++        near_plane_rounding(); clip_disabled_domain(); unused_raster_colors(); projection_and_aliases(); texture_coordinates(); emboss(); instanced_variant(); latched_normals(); lighting(); prepared_lighting_channels(); failures_and_keys();
+         if(argc==3 && std::string(argv[1])=="--fixtures") fixtures(argv[2]);
+         else require(argc==1,"usage: starlet_gx_transform_tests [--fixtures EXISTING_DIRECTORY]");
+         std::cout << "GX transform tests passed\n";

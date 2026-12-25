@@ -1,0 +1,91 @@
+--- a/third_party/starlet/src/gx/transform.cpp
++++ b/third_party/starlet/src/gx/transform.cpp
+@@ -393,6 +393,19 @@
+     return registers;
+ }
+ 
++// Correct a rounded nominal near=1 projection once when uploading GX uniforms,
++// rather than performing clipping tolerance arithmetic for every GLES vertex.
++// A real near distance greater than 1 by an appreciable amount stays unchanged.
++static void correct_near_one_projection(const State& s, TransformUniforms& u) {
++    if (s.xf(0x1026)) return;
++    const float a = u.projection[1][0], b = u.projection[1][1];
++    const double z = double(b) - double(a);
++    if (a < 0.0f && b < -1.0f && z < -1.0 && z >= -1.0000005) {
++        const float repaired = std::nextafter(b, 0.0f);
++        if (double(repaired) - double(a) >= -1.0) u.projection[1][1] = repaired;
++    }
++}
++
+ void direct_transform_uniforms(const State& s, TransformUniforms& u) {
+     const auto* xf = s.xf_data();
+     auto row = [xf](std::uint16_t base, unsigned width, TransformVector& v) {
+@@ -409,6 +422,7 @@
+         u.projection[i/4][i%4] = i < 6 ? as_float(s.xf(static_cast<std::uint16_t>(0x1020+i))) : 0.0f;
+         u.viewport[i/4][i%4] = i < 6 ? as_float(s.xf(static_cast<std::uint16_t>(0x101a+i))) : 0.0f;
+     }
++    correct_near_one_projection(s,u);
+     for (unsigned i = 0; i < 2; ++i) {
+         u.ambient[i] = color(s.xf(static_cast<std::uint16_t>(0x100a+i)));
+         u.material[i] = color(s.xf(static_cast<std::uint16_t>(0x100c+i)));
+@@ -424,6 +438,7 @@
+ void direct_transform_shared(const State& s, const TransformPipeline& p, TransformUniforms& u) {
+     for (unsigned i = 0; i < 6; ++i) u.projection[i/4][i%4] = as_float(s.xf(static_cast<std::uint16_t>(0x1020+i)));
+     u.projection[1][2] = u.projection[1][3] = 0.0f;
++    correct_near_one_projection(s,u);
+     unsigned lights = 0;
+     auto lanes = [](TransformVector& to, const TransformVector& from, unsigned i) {
+         if (i < 2) { to[0] = from[0]; to[1] = from[1]; to[2] = from[2]; } else to[3] = from[3];
+@@ -728,13 +743,7 @@
+     g << ",gx_eye.z*u_projection[1].x+u_projection[1].y," << (p.orthographic ? "1.0" : "-gx_eye.z") << ");\n";
+     // No gl_PointSize: only triangles are rasterized, and Mali r20 makes every triangle
+     // draw of a point-size-writing stage cost ~3x the CPU time in the driver.
+-    // A GX projection stored in single precision can put an intended near-plane vertex
+-    // one or two ULPs outside after mapping [-w,0] to the GLES clip range [-w,w].
+-    // Snap only this rounding-sized overshoot; preserve interior and genuinely clipped vertices.
+-    g << "    gx_gles_clip = vec4(gx_clip.xy,2.0*gx_clip.z+gx_clip.w,gx_clip.w);\n"
+-         "    if (gx_gles_clip.w > 0.0 && gx_gles_clip.z < -gx_gles_clip.w && gx_gles_clip.z >= -1.000001*gx_gles_clip.w)\n"
+-         "        gx_gles_clip.z = -gx_gles_clip.w;\n"
+-         "    gl_Position = gx_gles_clip;\n";
++    g << "    gx_gles_clip = vec4(gx_clip.xy,2.0*gx_clip.z+gx_clip.w,gx_clip.w);\n    gl_Position = gx_gles_clip;\n";
+     if (fog) {
+         // The window depth GL maps this vertex to: gl_FragCoord.z wherever the draw's depth is constant.
+         const auto fog_glsl = fast_fog_glsl(fog, "gxFogZ");
+--- a/third_party/starlet/tests/gx/transform_tests.cpp
++++ b/third_party/starlet/tests/gx/transform_tests.cpp
+@@ -411,24 +411,22 @@
+     require(validate_transform_vertices(*empty_transform.snapshot,*empty_vertices.snapshot,static_cast<TransformArithmetic>(0)).error==TransformError::unsupported_arithmetic,
+             "diagnostic rejects unknown arithmetic even for empty geometry");
+ }
+-// Exact coefficients of a perspective quad authored at the near plane. The
+-// rounded GX projection plus GLES depth remapping overshoots by two ULPs.
++// Near-plane projection coefficients from a real dialogue quad, independent of the game assets.
+ void near_plane_rounding() {
+     const std::uint32_t p4_word = 0xb9ec45af, p5_word = 0xbf800ec5;
+     float p4, p5; std::memcpy(&p4,&p4_word,4); std::memcpy(&p5,&p5_word,4);
+-    const float w = 1.0f;
+-    volatile float gx_z = -p4 + p5;
+-    const float z = 2.0f*gx_z+w;
+-    require(z < -w && z >= -1.000001f*w,"GX near-plane coefficient rounding fixture");
+-    const auto snap=[](float depth,float cw) { return cw>0 && depth < -cw && depth >= -1.000001f*cw ? -cw : depth; };
+-    require(snap(z,w)==-w,"near-plane overshoot must be accepted");
+-    require(snap(-1.01f,w)==-1.01f && snap(-0.99f,w)==-0.99f && snap(-2.0f,-1.0f)==-2.0f,
+-            "real clipping and valid vertices must be unchanged");
++    require(double(p5)-double(p4)<-1.0,"rounded coefficients really miss the near plane");
+     Fixture f; f.xf(0x1026,0); f.projection({1,0,1,0,p4,p5});
+-    const auto c=f.capture(vertex()); ok(c);
++    const auto c=f.capture(vertex()); ok(c); TransformUniforms u{};
++    direct_transform_shared(f.decoder.state(),c.snapshot->pipeline,u);
++    require(u.projection[1][0]==p4 && u.projection[1][1]==std::nextafter(p5,0.0f),"one ULP GPU-only projection correction");
++    require(double(u.projection[1][1])-double(p4)>=-1.0,"corrected projection admits nominal near plane");
+     const auto generated=generate_transform_glsl(c.snapshot->pipeline,TransformArithmetic::float32_candidate_v1); ok(generated);
+-    require(generated.source.find("gx_gles_clip.z < -gx_gles_clip.w && gx_gles_clip.z >= -1.000001*gx_gles_clip.w")!=std::string::npos &&
+-            generated.source.find("gx_gles_clip.z = -gx_gles_clip.w;")!=std::string::npos,"generated GX vertex shader includes bounded clip correction");
++    require(generated.source.find("gx_gles_clip.z < -gx_gles_clip.w")==std::string::npos,"no per-vertex clipping correction in the shader");
++    f.f(0x1025,-1.01f);direct_transform_shared(f.decoder.state(),c.snapshot->pipeline,u);
++    require(u.projection[1][1]==-1.01f,"genuine near-plane clipping is unchanged");
++    f.f(0x1025,p5);f.xf(0x1026,1);direct_transform_shared(f.decoder.state(),c.snapshot->pipeline,u);
++    require(u.projection[1][1]==p5,"orthographic projection is unchanged");
+ }
+ void write_bytes(const std::string& path,const std::vector<std::uint8_t>& bytes) {
+     std::ofstream stream(path,std::ios::binary); stream.write(reinterpret_cast<const char*>(bytes.data()),static_cast<std::streamsize>(bytes.size()));

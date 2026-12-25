@@ -40,8 +40,13 @@ sonic_debug_sample() {
 sonic_debug_run() {
     local game_pid monitor_pid rc stats="$GAMEDIR/stats.csv"
     if [[ -f "$stats" ]]; then mv -f -- "$stats" "$GAMEDIR/stats.previous.csv" || return 2; fi
-    printf '[debug] guest thread traces enabled; process stats every 5 s\n'
-    export GCRT_TRACE_GUEST_THREADS=1
+    if [[ "${SONIC_DIAGNOSTICS_TRACE:-1}" == 1 ]]; then
+        printf '[debug] guest thread traces enabled; process stats every 5 s\n'
+        export GCRT_TRACE_GUEST_THREADS=1
+    else
+        printf '[performance] process stats every 5 s; guest thread traces disabled\n'
+        unset GCRT_TRACE_GUEST_THREADS
+    fi
     # Keep SDL/PortMaster in the foreground launcher process group. Only the
     # monitor is additional; forward termination to the exact child.
     "$@" <&0 &

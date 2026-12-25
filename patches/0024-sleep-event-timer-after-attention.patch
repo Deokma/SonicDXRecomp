@@ -1,0 +1,45 @@
+--- a/runtime/src/events.cpp
++++ b/runtime/src/events.cpp
+@@ -26,11 +26,18 @@
+ // queue.back().when, or ~0 when empty: run_due_events checks it without the lock.
+ std::atomic<std::uint64_t> next_due{~0ull};
+ EventId next_id = 1;
+-// When the timer thread wakes by itself (~0: only when notified). An event at or after it needs
+-// no notification: the timer finds it when it wakes.
++// Deadline the timer is watching, or the due timestamp it has already signalled.
++// A later event does not need to wake it while the earlier event is pending.
+ std::uint64_t timer_target = ~0ull;
++bool timer_waiting_for_guest = false;
+ 
+-void note_next_due() { next_due.store(queue.empty() ? ~0ull : queue.back().when, std::memory_order_release); }
++void note_next_due() {
++    const std::uint64_t when = queue.empty() ? ~0ull : queue.back().when;
++    next_due.store(when, std::memory_order_release);
++    // run_due_events() and cancel() acknowledge a signalled deadline by changing
++    // the queue head. Equal timestamps are drained in scheduling order.
++    if (timer_waiting_for_guest && when != timer_target) timer_cv.notify_one();
++}
+ bool woken = false;
+ bool running = false;
+ std::thread timer;
+@@ -47,9 +54,17 @@
+         if (now >= when) {
+             raise_attention();
+             guest_cv.notify_all();
+-            // The guest consumes due events at its next safepoint; check again shortly.
+-            timer_target = now + 500000;
+-            timer_cv.wait_for(lock, std::chrono::microseconds(500));
++            // Every guest attention safepoint drains due events, or reaches
++            // another safepoint with attention still set. Reasserting the same
++            // pending deadline every 500 us only wakes this host thread while
++            // the guest may be blocked on GX. Wait for consumption/cancellation
++            // (or a new earlier head) instead of polling an unchanged queue.
++            timer_target = when;
++            timer_waiting_for_guest = true;
++            timer_cv.wait(lock, [when] {
++                return !running || queue.empty() || queue.back().when != when;
++            });
++            timer_waiting_for_guest = false;
+         } else {
+             timer_target = when;
+             timer_cv.wait_for(lock, std::chrono::nanoseconds(when - now));

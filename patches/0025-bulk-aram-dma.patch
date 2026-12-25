@@ -1,0 +1,103 @@
+diff --git a/runtime/src/dsp.cpp b/runtime/src/dsp.cpp
+--- a/runtime/src/dsp.cpp
++++ b/runtime/src/dsp.cpp
+@@ -9,6 +9,7 @@
+ #include "gcrt/sampler.hpp"
+ #include "starlet/dsp/microcode.hpp"
+ #include "starlet/dsp/recording.hpp"
++#include "aram_dma_bulk.hpp"
+ #ifdef GCRT_DSP_LLE
+ #include "dsp_lle.hpp"
+ #endif
+@@ -312,23 +313,29 @@
+         std::uint32_t decoded = 0x200000u << std::min<std::uint32_t>(mode, 4);
+         std::uint8_t* a = aram();
+-        std::uint32_t run = 0, run_length = 0;
+-        for (std::uint32_t done = 0; done < length; ++done) {
+-            std::uint32_t at = ar + done;
+-            bool present = at < std::max(decoded, 0x200000u);
+-            if (mode >= 4) at = (at & 0x3FFFFFu) | ((at >> 1) & 0xC00000u);
+-            else present = present && at < kAramSize;
+-            at &= kAramSize - 1;
+-            if (to_main) phys(mm)[done] = present ? a[at] : 0;
+-            else if (present) {
+-                a[at] = phys(mm)[done];
+-                if (run_length && run + run_length != at) {
+-                    recorder.aram_write(run, a + run, run_length);
+-                    run_length = 0;
+-                }
+-                if (!run_length) run = at;
+-                ++run_length;
+-            }
+-        }
+-        if (run_length) recorder.aram_write(run, a + run, run_length);
++        if (!recorder.active()) {
++            detail::aram_dma_bulk(phys(mm), a, ar, length, mode, to_main);
++        } else {
++            // Keep the original byte-by-byte ordering when recording: an
++            // aliased run can overlap a previously recorded physical run.
++            std::uint32_t run = 0, run_length = 0;
++            for (std::uint32_t done = 0; done < length; ++done) {
++                std::uint32_t at = ar + done;
++                bool present = at < std::max(decoded, 0x200000u);
++                if (mode >= 4) at = (at & 0x3FFFFFu) | ((at >> 1) & 0xC00000u);
++                else present = present && at < kAramSize;
++                at &= kAramSize - 1;
++                if (to_main) phys(mm)[done] = present ? a[at] : 0;
++                else if (present) {
++                    a[at] = phys(mm)[done];
++                    if (run_length && run + run_length != at) {
++                        recorder.aram_write(run, a + run, run_length);
++                        run_length = 0;
++                    }
++                    if (!run_length) run = at;
++                    ++run_length;
++                }
++            }
++            if (run_length) recorder.aram_write(run, a + run, run_length);
++        }
+         regs[0x2A / 2] = 0;
+         regs[0x28 / 2] &= 0x8000;
+diff --git a/runtime/src/aram_dma_bulk.hpp b/runtime/src/aram_dma_bulk.hpp
+new file mode 100644
+--- /dev/null
++++ b/runtime/src/aram_dma_bulk.hpp
+@@ -0,0 +1,37 @@
++#pragma once
++
++#include <algorithm>
++#include <cstdint>
++#include <cstring>
++
++namespace gcrt::detail {
++
++// ARAM's 32 MiB configuration aliases address bit 22 onto a 16 MiB chip.
++// On every 4 MiB span the physical mapping is contiguous. A transfer beyond
++// decoded memory sees the expansion bus: reads are zero, writes disappear.
++// Caller has validated the full main-memory range and owns both buffers.
++inline void aram_dma_bulk(std::uint8_t* main, std::uint8_t* aram,
++                          std::uint32_t address, std::uint32_t length,
++                          std::uint32_t mode, bool to_main) {
++    constexpr std::uint32_t kSpan = 0x400000;
++    const auto decoded = 0x200000u << std::min(mode, 4u);
++    std::uint32_t done = 0;
++    while (done < length) {
++        const auto at = address + done;
++        if (at >= decoded) {
++            if (to_main) std::memset(main + done, 0, length - done);
++            break;
++        }
++        auto count = std::min(length - done, decoded - at);
++        auto physical = at;
++        if (mode >= 4) {
++            physical = (at & (kSpan - 1)) | ((at >> 1) & 0xC00000u);
++            count = std::min(count, kSpan - (at & (kSpan - 1)));
++        }
++        if (to_main) std::memcpy(main + done, aram + physical, count);
++        else std::memcpy(aram + physical, main + done, count);
++        done += count;
++    }
++}
++
++}  // namespace gcrt::detail
+

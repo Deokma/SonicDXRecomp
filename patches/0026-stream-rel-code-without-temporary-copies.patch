@@ -1,0 +1,115 @@
+diff --git a/backend/modules.cpp b/backend/modules.cpp
+--- a/backend/modules.cpp
++++ b/backend/modules.cpp
+@@ -79,14 +79,21 @@
+     merge_sites(module, {});
+ }
+ 
+-// An executable section's bytes with each site as site_word.
+-void code_bytes(const GuestBytes& guest, const Module& module, const ModuleSection& s, std::vector<std::uint8_t>& out) {
+-    const std::uint8_t* bytes = guest(s.address, s.size);
+-    out.assign(bytes, bytes + s.size);
++// Relocation sites are sorted, unique and word-aligned by merge_sites/read_sites.
++template<class Visit>
++void visit_code_sites(const Module& module, const ModuleSection& s, Visit visit) {
+     auto site = std::lower_bound(module.sites.begin(), module.sites.end(), s.address,
+                                  [](const RelocSite& x, std::uint32_t a) { return x.address < a; });
+     for (; site != module.sites.end() && site->address + 4 <= s.address + s.size; ++site)
+-        put32(&out[site->address - s.address], site_word(*site, be32(&out[site->address - s.address])));
++        visit(*site, static_cast<std::size_t>(site->address - s.address));
++}
++
++// Hash unchanged spans directly; only relocation words need normalization.
++void fnv_bytes(std::uint64_t& h, const std::uint8_t* p, std::size_t size) {
++    for (std::size_t i = 0; i < size; ++i) {
++        h ^= p[i];
++        h *= 1099511628211ull;
++    }
+ }
+ 
+ } // namespace
+@@ -157,29 +164,47 @@
+ }
+ 
+ bool module_dol(const GuestBytes& guest, const Module& module, std::vector<std::uint8_t>& dol, std::string& error) {
+-    dol.assign(0x100, 0);
++    // Precalculate the final size to prevent vector growth and copying old sections.
++    // Validate the DOL layout before reserving so malformed modules cannot force
++    // allocations for sections that do not fit its table.
++    std::size_t total = 0x100;
+     unsigned text = 0, data = 0;
+-    std::vector<std::uint8_t> code;
++    for (const auto& s : module.sections) {
++        if (s.bss) continue;
++        if (s.exec ? text++ == 7 : data++ == 11) {
++            error = "module " + std::to_string(module.id) + " has more sections than a DOL holds";
++            return false;
++        }
++        if (s.size > 0xffffffffu - total) {
++            error = "module " + std::to_string(module.id) + " exceeds the DOL size limit";
++            return false;
++        }
++        total += s.size;
++    }
++    dol.clear();
++    dol.reserve(total);
++    dol.resize(0x100, 0);
++    text = data = 0;
+     for (const auto& s : module.sections) {
+         if (s.bss) {
+             put32(&dol[0xD8], s.address);
+             put32(&dol[0xDC], s.size);
+             continue;
+         }
+-        if (s.exec ? text == 7 : data == 11) {
+-            error = "module " + std::to_string(module.id) + " has more sections than a DOL holds";
+-            return false;
+-        }
+         const unsigned slot = s.exec ? text++ : 7 + data++;
+         const std::uint8_t* bytes = guest(s.address, s.size);
+-        if (s.exec) {
+-            code_bytes(guest, module, s, code);
+-            bytes = code.data();
+-        }
+-        put32(&dol[slot * 4], static_cast<std::uint32_t>(dol.size()));
++        const std::size_t offset = dol.size();
++        put32(&dol[slot * 4], static_cast<std::uint32_t>(offset));
+         put32(&dol[0x48 + slot * 4], s.address);
+         put32(&dol[0x90 + slot * 4], s.size);
+         dol.insert(dol.end(), bytes, bytes + s.size);
++        if (s.exec) {
++            // Normalize in the final DOL, without a second full code-section vector.
++            auto* section = dol.data() + offset;
++            visit_code_sites(module, s, [&](const RelocSite& site, std::size_t at) {
++                put32(section + at, site_word(site, be32(section + at)));
++            });
++        }
+     }
+     put32(&dol[0xE0], module.prolog);
+     return true;
+@@ -192,17 +217,19 @@
+     fnv(h, module.epilog);
+     fnv(h, module.unresolved);
+     for (const auto& site : module.sites) fnv(h, site.address | site.branch);
+-    std::vector<std::uint8_t> code;
+     for (const auto& s : module.sections) {
+         fnv(h, s.address);
+         fnv(h, s.size);
+         fnv(h, s.exec | s.bss << 1);
+         if (!s.exec) continue;
+-        code_bytes(guest, module, s, code);
+-        for (std::uint8_t b : code) {
+-            h ^= b;
+-            h *= 1099511628211ull;
+-        }
++        const auto* bytes = guest(s.address, s.size);
++        std::size_t at = 0;
++        visit_code_sites(module, s, [&](const RelocSite& site, std::size_t offset) {
++            fnv_bytes(h, bytes + at, offset - at);
++            fnv(h, site_word(site, be32(bytes + offset)));
++            at = offset + 4;
++        });
++        fnv_bytes(h, bytes + at, s.size - at);
+     }
+     return h;
+ }

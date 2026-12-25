@@ -1,0 +1,193 @@
+--- a/third_party/starlet/include/starlet/gx/state.hpp
++++ b/third_party/starlet/include/starlet/gx/state.hpp
+@@ -93,6 +93,9 @@
+     std::uint64_t revision() const { return revision_; }
+     // Per-category change counters; each change also advances revision().
+     std::uint64_t bp_revision() const { return bp_revision_; }
++    // BP 0x66 is an operation even when the written register value is identical.
++    std::uint64_t texture_invalidation_revision() const { return texture_invalidation_revision_; }
++    std::uint64_t palette_revision() const { return palette_generation_; }
+     // BP changes other than regular-bank TEV color registers (E0..E7 with bit23 clear).
+     std::uint64_t bp_state_revision() const { return bp_state_revision_; }
+     std::uint64_t cp_revision() const { return cp_revision_; }
+@@ -155,7 +158,7 @@
+     std::array<std::shared_ptr<const PaletteBlock>, palette_bytes / 512> palette_{};
+     std::array<std::uint8_t, 9> matrix_indices_{};
+     std::uint32_t bp_mask_ = 0x00ffffff;
+-    std::uint64_t palette_generation_ = 0;
++    std::uint64_t palette_generation_ = 0, texture_invalidation_revision_ = 0;
+     std::uint64_t revision_ = 0;
+     std::uint64_t bp_revision_ = 0, bp_state_revision_ = 0, cp_revision_ = 0, xf_memory_revision_ = 0, xf_register_revision_ = 0;
+     std::uint64_t cp_layout_revision_ = 0, matrix_index_revision_ = 0, xf_post_light_revision_ = 0;
+--- a/third_party/starlet/src/gx/decoder.cpp
++++ b/third_party/starlet/src/gx/decoder.cpp
+@@ -154,6 +154,7 @@
+         state_.bp_mask_ = 0xffffff;
+         state_.bp_[0xfe] = state_.bp_mask_;
+     }
++    if (address == 0x66) ++state_.texture_invalidation_revision_;
+     if (changed) {
+         state_.mark_bp(address);
+         ++state_.revision_;
+--- a/third_party/starlet/src/gx/trace/access.cpp
++++ b/third_party/starlet/src/gx/trace/access.cpp
+@@ -58,6 +58,9 @@
+     s.last_xf_memory_write_.first = r.u16();
+     s.last_xf_memory_write_.end = r.u16();
+     for (auto& e : s.texture_extents_) { e.width = r.u16(); e.height = r.u16(); }
++    // Restored snapshots have new texture contents. Keep the v1 trace format and
++    // treat a restore as a local invalidation boundary (the epoch is not serialized).
++    ++s.texture_invalidation_revision_;
+     s.bp_dirty_ = {};
+     s.xf_dirty_ = {};
+     s.rebuild_registers();
+--- a/third_party/starlet/src/gx/gles/direct.cpp
++++ b/third_party/starlet/src/gx/gles/direct.cpp
+@@ -288,6 +288,7 @@
+     struct Texture {
+         TextureKey key;
+         std::uint64_t key_hash = 0, content = 0, validated = 0, used = 0, segment = 0;
++        std::uint64_t invalidation = 0;
+         GLuint name = 0;
+         std::size_t bytes = 0, source_bytes = 0;
+         const std::uint8_t* pointer = nullptr;
+@@ -821,6 +822,7 @@
+         return {};
+     }
+     std::uint64_t segment = 1, frame = 1, sequence = 0;
++    std::uint64_t texture_invalidation_seen = 0, palette_revision_seen = 0;
+     // The last frame in which every texture was found in use.
+     std::uint64_t textures_in_use = 0;
+     // Keyed by the BP revision that ignores TEV colour writes, which most draws make, and
+@@ -1526,9 +1528,10 @@
+             t.content = content(t);
+         };
+         if (entry) {
+-            if (limits.verify_textures || entry->validated != frame) {
++            const bool invalidated = entry->invalidation != texture_invalidation_seen;
++            if (limits.verify_textures || invalidated || entry->validated != frame) {
+                 const auto generation = generation_of(*entry);
+-                const bool full = limits.verify_textures || !generation || entry->volatile_data || generation != entry->generation ||
++                const bool full = limits.verify_textures || invalidated || !generation || entry->volatile_data || generation != entry->generation ||
+                                   ((frame + (entry->key_hash & 15)) & 15) == 0;
+                 if (full) {
+                     ++stats.texture_validations;
+@@ -1541,6 +1544,7 @@
+                     entry->generation = generation_of(*entry);
+                 }
+                 entry->validated = frame;
++                entry->invalidation = texture_invalidation_seen;
+             }
+         } else {
+             auto created = std::make_unique<Texture>();
+@@ -1548,6 +1552,7 @@
+             decode(*created);
+             created->generation = generation_of(*created);
+             created->validated = frame;
++            created->invalidation = texture_invalidation_seen;
+             entry = created.get();
+             textures.push_back(std::move(created));
+             texture_index.emplace(key_hash, entry);
+@@ -3112,6 +3117,15 @@
+         return true;
+     }
+     void draw(const State& state, const Draw& draw, MemoryReader& memory, TextureCmprModel cmpr) {
++        // A game can rewrite a glyph atlas or reload its TLUT in the middle of a frame.
++        // The draw plan does not include those operations. Re-resolve the texture handles
++        // on use, and force source validation only across explicit invalidations.
++        if (texture_invalidation_seen != state.texture_invalidation_revision() ||
++            palette_revision_seen != state.palette_revision()) {
++            texture_invalidation_seen = state.texture_invalidation_revision();
++            palette_revision_seen = state.palette_revision();
++            textures_changed();
++        }
+         // The XF receives every vertex, including those of draws culled or skipped below.
+         if (draw.layout.normal.mode != AttributeMode::none) {
+             LatchedNormal captured;
+--- a/third_party/starlet/tests/gx/gles/renderer_tests.cpp
++++ b/third_party/starlet/tests/gx/gles/renderer_tests.cpp
+@@ -707,6 +707,58 @@
+     s = renderer.stats().direct;
+     check(s.texture_mutations == mutations + 1 && fake::draw_first == 0x42, "a new source generation hashes the source and sees the change");
+ }
++
++// A font atlas can be rewritten at the same guest address in the middle of a frame.
++// Explicit GX texture-cache invalidation must make the next draw observe the new bytes.
++void direct_texture_invalidation() {
++    for (const auto shading : {DirectShading::exact, DirectShading::fast}) {
++        GlesLimits limits; limits.direct.shading = shading; limits.direct.background_programs = false;
++        GlesRenderer renderer(limits); Fixture f; const auto command = f.command();
++        GenerationMemory memory; memory.bytes = f.memory.bytes;
++        renderer.draw_direct(f.decoder.state(), command, memory);
++        std::fill(memory.bytes.begin(), memory.bytes.end(), 0x42);
++        f.bp(0x66, 0x1000);
++        renderer.draw_direct(f.decoder.state(), command, memory);
++        renderer.wait_until_idle();
++        auto s = renderer.stats().direct;
++        check(s.texture_uploads == 2 && s.texture_mutations == 1 && s.submissions == 2 && fake::draw_first == 0x42,
++              "GXInvalidateTexAll refreshes a same-frame texture source");
++        std::fill(memory.bytes.begin(), memory.bytes.end(), 0x17);
++        f.bp(0x66, 0x1000);
++        renderer.draw_direct(f.decoder.state(), command, memory);
++        renderer.wait_until_idle();
++        s = renderer.stats().direct;
++        check(s.texture_uploads == 3 && s.texture_mutations == 2 && fake::draw_first == 0x17,
++              "repeated GPU invalidation refreshes a reused texture");
++        f.bp(0x66, 0x1000);
++        renderer.draw_direct(f.decoder.state(), command, memory);
++        renderer.wait_until_idle();
++        check(renderer.stats().direct.texture_uploads == 3, "unchanged source is not uploaded again");
++    }
++}
++
++void direct_batched_tlut_reload() {
++    GlesLimits limits; limits.direct.shading = DirectShading::fast; limits.direct.background_programs = false;
++    GlesRenderer renderer(limits); Fixture f;
++    f.memory.bytes.assign(32,0);
++    f.bp(0x33,7); f.bp(0x8b,7u|(7u<<10)|(8u<<20)); // CI4 8x8 map 3
++    f.bp(0x9b,1u|(2u<<10)); // RGB5A3 TLUT @512
++    std::array<std::uint8_t,32> palette{};
++    const auto load = [&] {
++        check(bool(f.decoder.load_tlut((1u<<10)|1u,{palette.data(),palette.size()})), "load CI4 palette");
++    };
++    load();
++    renderer.draw_direct(f.decoder.state(),f.command(),f.memory);
++    palette[0]=palette[1]=0xff; load(); // Transparent to opaque white
++    f.f(3,10.f);
++    renderer.draw_direct(f.decoder.state(),f.command(),f.memory);
++    renderer.wait_until_idle();
++    const auto s=renderer.stats().direct;
++    check(s.batched_draws==2, "both CI4 quads are batched");
++    check(s.state_plans==1, "same raster/texture plan is reused");
++    check(s.texture_uploads==2, "same-segment TLUT reload must use new palette texture");
++}
++
+ // Resident Evil 4's village alternates between views that use about 390 small textures.
+ void large_texture_working_set() {
+     struct Textures : test::Memory {
+@@ -3300,7 +3352,15 @@
+     for (unsigned frame = 0; frame < 256; ++frame) skin(frame);
+     check(renderer.stats().direct.geometry_misses == misses + 2, "a list that keeps moving is tried again less often");
+ }
+-int main() {
++int main(int argc, char** argv) {
++    if (argc == 2) {
++        try {
++            if (std::string(argv[1]) == "--texture-invalidation") direct_texture_invalidation();
++            else if (std::string(argv[1]) == "--tlut-reload") direct_batched_tlut_reload();
++            else return 2;
++            return 0;
++        } catch (const std::exception& e) { std::cerr << e.what() << '\n'; return 1; }
++    }
+     explicit_completion();
+     slow_retirement_is_a_hitch();
+     try {
+@@ -3361,7 +3421,7 @@
+         exact_snapshots();
+         frames_in_flight(); skipped_frames();
+         region_snapshots(); panfrost_readback(); idle_snapshot_publication();
+-        texture_generations();
++        texture_generations(); direct_texture_invalidation(); direct_batched_tlut_reload();
+         present_mapping(); no_blits_on_the_frame_path();
+         std::cout << "GLES dispatch boundary tests passed (not GPU rendering proof)\n";
+     } catch (const std::exception &e) {

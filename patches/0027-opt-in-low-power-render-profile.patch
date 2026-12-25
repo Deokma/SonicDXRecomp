@@ -1,0 +1,39 @@
+--- a/frontend/src/frontend.cpp
++++ b/frontend/src/frontend.cpp
+@@ -1,4 +1,5 @@
+ #include "gcrt/frontend.hpp"
++#include "gcrt/render_profile.hpp"
+ 
+ #include "gcrt/devices.hpp"
+ #include "gcrt/gcrt.hpp"
+@@ -706,6 +707,10 @@
+             if (!pads.nav.record(path)) fatal("cannot write %s", path.c_str());
+         } else fatal("unknown option %s", a.c_str());
+     }
++    const int render_divisor = render_profile_divisor(std::getenv("GCRT_RENDER_DIVISOR"),
++                                                       std::getenv("GCRT_SHADING_EXACT") != nullptr);
++    if (!render_divisor) fatal("GCRT_RENDER_DIVISOR must be 1 or 2; 2 requires fast shading");
++    if (render_divisor == 2) log("Graphics: low-power (half-resolution EFB; native guest timing)\n");
+     if (const char* v = std::getenv("GCRT_VERBOSE")) verbosity = std::atoi(v);
+     if (pads.navigating)
+         pads.nav.on_exit([profile, capture](int status) {
+@@ -746,6 +751,7 @@
+ 
+     sg::GlesLimits limits;
+     limits.efb.height = game.efb_height;
++    limits.render_divisor = render_divisor;
+     if (game.queued_tasks) limits.queued_tasks = game.queued_tasks;
+     limits.direct.shading = std::getenv("GCRT_SHADING_EXACT") ? sg::DirectShading::exact : sg::DirectShading::fast;
+     // Recompiled code writes guest RAM without telling the renderer.
+--- /dev/null
++++ b/frontend/include/gcrt/render_profile.hpp
+@@ -0,0 +1,9 @@
++#pragma once
++namespace gcrt {
++// Return 0 for invalid values; nullptr preserves native resolution.
++constexpr int render_profile_divisor(const char* value, bool exact) {
++    if (!value || (value[0] == '1' && value[1] == '\0')) return 1;
++    if (!exact && value[0] == '2' && value[1] == '\0') return 2;
++    return 0;
++}
++}

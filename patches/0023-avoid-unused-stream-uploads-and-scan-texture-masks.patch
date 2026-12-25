@@ -1,0 +1,112 @@
+diff --git a/third_party/starlet/src/gx/gles/direct.cpp b/third_party/starlet/src/gx/gles/direct.cpp
+index d49461e..07bd88f 100644
+--- a/third_party/starlet/src/gx/gles/direct.cpp
++++ b/third_party/starlet/src/gx/gles/direct.cpp
+@@ -2989,7 +2989,8 @@ struct GlesDirect::Impl {
+               batch.state == planned_index && batch.expanded == expanded && !limits.verify_textures)) {
+             std::array<GLuint, 8> names{}, samplers_used{};
+             const auto planned = state_view(planned_index);
+-            for (unsigned map = 0; map < 8; ++map) if (p->plan->maps & (1u << map)) {
++            for (unsigned maps = p->plan->maps; maps; maps &= maps - 1) {
++                const unsigned map = __builtin_ctz(maps);
+                 names[map] = texture(state, map, planned.textures[map], memory, cmpr);
+                 samplers_used[map] = sampler(planned.textures[map].sampler);
+             }
+@@ -3177,7 +3178,8 @@ struct GlesDirect::Impl {
+         if (limits.verify_textures || !(last_textures.valid && last_textures.bp == state.bp_revision() &&
+               last_textures.segment == segment && last_textures.frame == frame && last_textures.program == &p)) {
+             last_textures.textures.fill(0); last_textures.samplers.fill(0);
+-            for (unsigned map = 0; map < 8; ++map) if (p.plan->maps & (1u << map)) {
++            for (unsigned maps = p.plan->maps; maps; maps &= maps - 1) {
++                const unsigned map = __builtin_ctz(maps);
+                 last_textures.textures[map] = texture(state, map, planned.textures[map], memory, cmpr);
+                 last_textures.samplers[map] = sampler(planned.textures[map].sampler);
+                 last_textures.palettes[map] = palette_generation(state, planned.textures[map]);
+@@ -3422,7 +3424,8 @@ struct GlesDirect::Impl {
+             if (previous) record.raster_changed = previous->groups.raster != state.groups.raster || previous->expanded != state.expanded;
+             previous = &state;
+             record.texture_changes = 0;
+-            for (unsigned map = 0; map < 8; ++map) if (program.plan->maps & (1u << map)) {
++            for (unsigned maps = program.plan->maps; maps; maps &= maps - 1) {
++                const unsigned map = __builtin_ctz(maps);
+                 if (!(bound & (1u << map)) || textures[map] != record.textures[map] || samplers[map] != record.samplers[map])
+                     record.texture_changes |= 1u << map;
+                 textures[map] = record.textures[map]; samplers[map] = record.samplers[map]; bound |= 1u << map;
+@@ -3577,11 +3580,16 @@ struct GlesDirect::Impl {
+             glBindBuffer(GL_ARRAY_BUFFER, dynamic_vbo);
+             glBufferData(GL_ARRAY_BUFFER, static_cast<GLsizeiptr>(seg.dynamic_vertices.size()), seg.dynamic_vertices.data(), GL_STREAM_DRAW);
+         }
++        // An all-resident segment has no streamed vertices or indices. Do not
++        // replace otherwise-unused buffer storage with zero-byte allocations;
++        // retain the initial binding/VAO state for the draw loop.
+         glBindBuffer(GL_ARRAY_BUFFER, vbo);
+-        glBufferData(GL_ARRAY_BUFFER, static_cast<GLsizeiptr>(seg.vertices.size()), seg.vertices.data(), GL_STREAM_DRAW);
++        if (!seg.vertices.empty())
++            glBufferData(GL_ARRAY_BUFFER, static_cast<GLsizeiptr>(seg.vertices.size()), seg.vertices.data(), GL_STREAM_DRAW);
+         glBindVertexArray(vao);
+         glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, ibo);
+-        glBufferData(GL_ELEMENT_ARRAY_BUFFER, static_cast<GLsizeiptr>(seg.indices.size() * 4), seg.indices.data(), GL_STREAM_DRAW);
++        if (!seg.indices.empty())
++            glBufferData(GL_ELEMENT_ARRAY_BUFFER, static_cast<GLsizeiptr>(seg.indices.size() * 4), seg.indices.data(), GL_STREAM_DRAW);
+         glBindBuffer(GL_UNIFORM_BUFFER, ubo);
+         glBufferData(GL_UNIFORM_BUFFER, static_cast<GLsizeiptr>(seg.uniforms.size()), seg.uniforms.data(), GL_STREAM_DRAW);
+         phase.reset();
+diff --git a/third_party/starlet/tests/gx/gles/fake_gles.cpp b/third_party/starlet/tests/gx/gles/fake_gles.cpp
+index 8e122d5..1ee6fbb 100644
+--- a/third_party/starlet/tests/gx/gles/fake_gles.cpp
++++ b/third_party/starlet/tests/gx/gles/fake_gles.cpp
+@@ -21,6 +21,7 @@ std::map<GLuint, std::vector<unsigned char>> buffers;
+ std::vector<unsigned char> split_vertices;
+ std::vector<std::uint32_t> split_indices;
+ unsigned static_buffer_uploads = 0, split_draws = 0, split_misaligned = 0;
++unsigned empty_stream_geometry_uploads = 0, nonempty_stream_geometry_uploads = 0;
+ GLenum submitted_index_type = 0;
+ 
+ bool track_uniforms=false;
+@@ -238,6 +239,10 @@ void glDrawBuffers(GLsizei n, const GLenum* buffers) { fake::draw_buffers[fake::
+ void glBufferSubData(GLenum, GLintptr, GLsizeiptr, const void*) {}
+ void glBufferData(GLenum target, GLsizeiptr size, const void *data, GLenum usage) {
+     if (target == GL_ARRAY_BUFFER || target == GL_ELEMENT_ARRAY_BUFFER) {
++        if (usage == GL_STREAM_DRAW) {
++            if (size == 0) ++fake::empty_stream_geometry_uploads;
++            else ++fake::nonempty_stream_geometry_uploads;
++        }
+         const auto name = target == GL_ARRAY_BUFFER ? fake::array_buffer : fake::vertex_arrays[fake::vertex_array].elements;
+         auto& bytes = fake::buffers[name]; bytes.resize(size);
+         if (data && size) std::memcpy(bytes.data(), data, size);
+diff --git a/third_party/starlet/tests/gx/gles/renderer_tests.cpp b/third_party/starlet/tests/gx/gles/renderer_tests.cpp
+index e1ac555..0e406c4 100644
+--- a/third_party/starlet/tests/gx/gles/renderer_tests.cpp
++++ b/third_party/starlet/tests/gx/gles/renderer_tests.cpp
+@@ -32,6 +32,7 @@ extern starlet::gx::TransformUniforms uploaded_transform;
+ extern std::vector<unsigned char> submitted_vertices, split_vertices;
+ extern std::vector<std::uint32_t> split_indices;
+ extern unsigned split_draws, static_buffer_uploads, split_misaligned;
++extern unsigned empty_stream_geometry_uploads, nonempty_stream_geometry_uploads;
+ extern GLenum submitted_index_type;
+ extern std::vector<std::uint16_t> submitted_indices;
+ extern unsigned submitted_index_count;
+@@ -2965,15 +2966,23 @@ void direct_geometry_cache() {
+     GlesRenderer renderer;
+     // The payload has no source, as vertices a port writes itself: it is cached once its
+     // content shows up again.
++    const auto streamed_uploads_before = fake::nonempty_stream_geometry_uploads;
+     renderer.draw_direct(f.decoder.state(), draw, memory); renderer.wait_until_idle();
+     auto s = renderer.stats().direct;
+     check(s.geometry_misses == 0 && s.geometries == 0 && s.vertex_bytes > 0, "sourceless geometry streams when first seen");
+     const auto streamed = s.vertex_bytes;
++    check(fake::nonempty_stream_geometry_uploads == streamed_uploads_before + 2,
++          "the streamed segment still uploads both vertex and index data");
++    const auto empty_uploads_before = fake::empty_stream_geometry_uploads;
++    const auto cached_uploads_before = fake::nonempty_stream_geometry_uploads;
+     renderer.draw_direct(f.decoder.state(), draw, memory);
+     renderer.draw_direct(f.decoder.state(), draw, memory); renderer.wait_until_idle();
+     s = renderer.stats().direct;
+     check(s.geometry_misses == 1 && s.geometry_hits == 1 && s.geometries == 1, "unchanged indexed geometry is reused");
+     check(s.vertex_bytes == streamed, "cached geometry draws from resident buffers without streaming");
++    check(fake::empty_stream_geometry_uploads == empty_uploads_before &&
++          fake::nonempty_stream_geometry_uploads == cached_uploads_before,
++          "an all-resident segment does not orphan the streamed vertex/index buffers");
+     memory.positions[0] ^= 1;
+     renderer.draw_direct(f.decoder.state(), draw, memory); renderer.wait_until_idle();
+     s = renderer.stats().direct;

@@ -93,6 +93,8 @@ def main():
         member(archive, debug_launch, (TEMPLATE / debug_launch).read_bytes(), 0o755)
         member(archive, "sonicdx/diagnostics.sh", (TEMPLATE / "sonicdx/diagnostics.sh").read_bytes(), 0o644)
         member(archive, "sonicdx/README.txt", (TEMPLATE / "sonicdx/README.txt").read_bytes())
+        for name in ("cover.png", "cover-source.txt"):
+            member(archive, "sonicdx/" + name, (TEMPLATE / "sonicdx" / name).read_bytes())
         for license_name in ("gekko-recomp-GPL-3.0.txt", "sbc-port-overlay-MIT.txt", "starlet.txt", "spleen-BSD-2-Clause.txt", "fmt-LICENSE.txt", "zstd-LICENSE.txt", "zstd-COPYING.txt", "dolphin-GPL-2.0-or-later.txt", "dolphin-MIT.txt", "dolphin-BSD-3-Clause.txt", "dolphin-CC0-1.0.txt"):
             member(archive, "sonicdx/licenses/" + license_name, (TEMPLATE / "sonicdx/licenses" / license_name).read_bytes())
         member(archive, "sonicdx/sonic-dx.aarch64", args.binary.read_bytes(), 0o755)

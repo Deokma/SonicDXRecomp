@@ -1,10 +1,10 @@
-Sonic Adventure DX R11 author preview - experimental native AArch64 port for muOS / RG40XX H
+Sonic Adventure DX R16 optimization preview - experimental native AArch64 port for muOS / RG40XX H
 
 Adaptation for RG40XX H: Deokma. Upstream runtime: Producdevity/gekko-recomp (GPL-3.0).
 Overlay: Producdevity/sbc-port-overlay (MIT). Original game and third-party credits remain.
 
 This is a manual test package, not a finished game or a PortMaster store release.
-The ZIP contains no game image, game assets, translated game code or GameCube BIOS.
+The ZIP contains no game image, in-game assets, translated game code or GameCube BIOS. It includes cover artwork only.
 
 Extract onto the SD card. For muOS Andromeda, place both .sh launchers in ROMS/Ports and the sonicdx folder in ports/ at the SD root. Colocated launchers and sonicdx data are also supported. Use 64-bit muOS with PortMaster.
 If data/ is empty, place your own USA revision 0 GameCube image (GXSE8P)
@@ -25,7 +25,7 @@ Select memory card A, Adventure, Sonic and Game. The left stick moves Sonic.
 Use the bottom face button to jump and press it again in the air to attack.
 The left face button maps to GameCube B. Start pauses the battle.
 
-R10 reached Chaos 0 and the hotel/pool area on an RG40XX H. R11 has been built but not tested on the handheld. Subtitles and the pause menu in the hotel/pool area are known issues.
+R16 has been reported working on an RG40XX H. Full-game compatibility, all dialogue and pause-menu scenes and controlled performance/temperature comparison remain unverified.
 The launcher writes sonicdx/log.txt.
 
 Diagnostics:
@@ -42,3 +42,13 @@ Diagnostics:
 - For a bug report send log.txt and stats.csv, note what you were doing.
   Real gameplay FPS is reported by the runtime in the perf lines, not CPU%/VI fields.
   Debug has some overhead; use normal mode for performance comparisons.
+- For R16 performance comparisons, create sonicdx/conf/performance (or set
+  SONIC_PERF=1). This records stats.csv without guest thread traces. Debug
+  takes precedence if both flags are present.
+- Optional R16 low-power graphics: create sonicdx/conf/low-power (or set
+  SONIC_LOW_POWER=1). Internal EFB is half width/height; display and guest
+  timing remain native. A separate shader-cache-low-power is created; saves
+  remain shared. Remove the flag to restore native graphics. Thin text,
+  readback-sensitive effects and real-device temperature need validation.
+
+ARTWORK: cover.png (300x450 portrait, original USA GameCube cover). On muOS the launcher copies it into the External - Ports box/grid catalogue if artwork is missing. Existing custom artwork is never overwritten.
